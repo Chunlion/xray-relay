@@ -328,9 +328,9 @@ get_ip() {
 }
 
 probe_socks_udp() {
-    local node="$1" report relay kind e2e
+    local node="$1" report relay e2e
     report=$(NODE_JSON="$node" python3 - <<'PYEOF'
-import ipaddress, json, os, socket, struct, sys
+import json, os, socket, struct, sys
 
 node = json.loads(os.environ["NODE_JSON"])
 if node.get("protocol") != "socks":
@@ -359,68 +359,57 @@ def read_exact(size):
         data += chunk
     return data
 
-try:
-    control.sendall(b"\x05\x01" + (b"\x02" if user else b"\x00"))
-    reply = read_exact(2)
-    if reply[1] == 2:
-        name, secret = user.encode(), password.encode()
-        control.sendall(b"\x01" + bytes([len(name)]) + name + bytes([len(secret)]) + secret)
-        if read_exact(2)[1] != 0:
-            out("AUTH")
-    elif reply[1] != 0:
-        out("METHOD:%d" % reply[1])
-    control.sendall(b"\x05\x03\x00\x01" + b"\x00\x00\x00\x00" + b"\x00\x00")
-    header = read_exact(4)
-    if header[1] != 0:
-        out("ASSOC:%d" % header[1])
-    atyp = header[3]
-    if atyp == 1:
-        relay_host = socket.inet_ntoa(read_exact(4))
-    elif atyp == 4:
-        relay_host = socket.inet_ntop(socket.AF_INET6, read_exact(16))
-    elif atyp == 3:
-        relay_host = read_exact(read_exact(1)[0]).decode(errors="replace")
-    else:
-        out("ASSOC:地址类型 %d 不支持" % atyp)
-    relay_port = struct.unpack("!H", read_exact(2))[0]
-except OSError:
-    out("ASSOC:连接中断")
-finally:
-    control.close()
+with control:
+    try:
+        method = 2 if user else 0
+        control.sendall(bytes([5, 1, method]))
+        version, selected = read_exact(2)
+        if version != 5:
+            out("HANDSHAKE")
+        if selected != method:
+            out("METHOD")
+        if method == 2:
+            name, secret = user.encode(), password.encode()
+            control.sendall(b"\x01" + bytes([len(name)]) + name + bytes([len(secret)]) + secret)
+            if read_exact(2)[1] != 0:
+                out("AUTH")
+        control.sendall(b"\x05\x03\x00\x01" + b"\x00" * 6)
+        _, status, _, atyp = read_exact(4)
+        if status != 0:
+            out(f"ASSOC:{status}")
+        if atyp == 1:
+            relay_host = socket.inet_ntoa(read_exact(4))
+        elif atyp == 4:
+            relay_host = socket.inet_ntop(socket.AF_INET6, read_exact(16))
+        elif atyp == 3:
+            relay_host = read_exact(read_exact(1)[0]).decode("ascii")
+        else:
+            out("HANDSHAKE")
+        relay_port = struct.unpack("!H", read_exact(2))[0]
+    except (OSError, UnicodeError):
+        out("HANDSHAKE")
 
-if atyp == 3:
-    kind = "domain"
-else:
-    address = ipaddress.ip_address(relay_host)
-    if address.is_unspecified:
-        kind = "unspecified"
-    elif address.is_loopback:
-        kind = "loopback"
-    elif address.is_link_local:
-        kind = "linklocal"
-    elif address.is_private:
-        kind = "private"
-    else:
-        kind = "public"
-
-# 用一次 DNS 查询验证真实的 UDP 出口；0.0.0.0 按 Xray 的行为改用服务器地址。
-target = host if kind == "unspecified" else relay_host
-family = socket.AF_INET6 if ":" in target else socket.AF_INET
-query = struct.pack("!HHHHHH", 0x5A5A, 0x0100, 1, 0, 0, 0)
-query += b"\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
-packet = b"\x00\x00\x00\x01" + socket.inet_aton("1.1.1.1") + struct.pack("!H", 53) + query
-datagram = socket.socket(family, socket.SOCK_DGRAM)
-datagram.settimeout(3)
-try:
-    datagram.sendto(packet, (target, relay_port))
-    e2e = "ok" if datagram.recv(2048)[10:12] == b"\x5a\x5a" else "bad"
-except OSError:
-    e2e = "timeout"
-finally:
-    datagram.close()
-print(f"ASSOC relay={relay_host}:{relay_port} kind={kind} e2e={e2e}")
+    # UDP ASSOCIATE 只在 TCP 控制连接打开期间有效。
+    target = host if relay_host in ("0.0.0.0", "::") else relay_host
+    udp_header = b"\x00\x00\x00\x01" + socket.inet_aton("1.1.1.1") + struct.pack("!H", 53)
+    query = os.urandom(2) + struct.pack("!HHHHH", 0x0100, 1, 0, 0, 0)
+    query += b"\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
+    try:
+        addresses = socket.getaddrinfo(target, relay_port, type=socket.SOCK_DGRAM)
+        family, _, _, _, address = next((item for item in addresses if item[0] == control.family), addresses[0])
+        with socket.socket(family, socket.SOCK_DGRAM) as datagram:
+            datagram.settimeout(3)
+            datagram.connect(address)
+            datagram.send(udp_header + query)
+            reply = datagram.recv(2048)
+        valid = (len(reply) >= len(udp_header) + 12 and reply.startswith(udp_header + query[:2])
+                 and reply[len(udp_header) + 2] & 0x80)
+        e2e = "ok" if valid else "bad"
+    except OSError:
+        e2e = "no-reply"
+    print(f"ASSOC relay={relay_host}:{relay_port} e2e={e2e}")
 PYEOF
-) || report="CONNECT:探测脚本异常"
+) || report="ERROR"
     case "$report" in
         SKIP)
             return 0
@@ -431,33 +420,36 @@ PYEOF
         AUTH)
             echo "警告：上游 SOCKS5 认证失败，UDP 未验证。" >&2
             ;;
-        METHOD:*)
+        METHOD)
             echo "警告：上游 SOCKS5 不接受所需的认证方式，UDP 未验证。" >&2
             ;;
+        HANDSHAKE)
+            echo "警告：SOCKS5 握手未完成或返回无效数据，UDP 未验证。" >&2
+            ;;
+        ERROR)
+            echo "警告：UDP 探测脚本执行失败。" >&2
+            ;;
         ASSOC:7)
-            echo "警告：上游拒绝 UDP ASSOCIATE，不支持 UDP 转发。Wi-Fi Calling 需要 UDP，请更换上游或改用它的 VLESS 接入。" >&2
+            echo "警告：上游不支持 UDP ASSOCIATE（SOCKS5 回复 7）。" >&2
+            ;;
+        ASSOC:4)
+            echo "警告：上游拒绝 UDP ASSOCIATE（SOCKS5 回复 4：主机不可达）。" >&2
             ;;
         ASSOC:*)
-            echo "警告：上游拒绝 UDP ASSOCIATE（${report#ASSOC:}），UDP 不可用。" >&2
+            echo "警告：上游拒绝 UDP ASSOCIATE（SOCKS5 回复 ${report#ASSOC:}）。" >&2
             ;;
         ASSOC\ relay=*)
             relay=${report#*relay=}; relay=${relay%% *}
-            kind=${report#*kind=}; kind=${kind%% *}
             e2e=${report##*e2e=}
             case "$e2e" in
                 ok)
-                    echo "UDP 出口已确认（DNS 查询往返正常）。"
+                    echo "UDP DNS 探测成功（1.1.1.1:53）。"
+                    ;;
+                bad)
+                    echo "警告：UDP 中继 ${relay} 返回的 DNS 响应无效，UDP 出口未验证。" >&2
                     ;;
                 *)
-                    case "$kind" in
-                        loopback|private|linklocal)
-                            echo "警告：上游返回的 UDP 中继地址 ${relay} 是本机或内网地址，Xray 会把 UDP 直接发往该地址，链路必然中断。" >&2
-                            echo "      请在上游把 SOCKS5 入站的监听 IP 改为 0.0.0.0 或公网地址（3x-ui 默认是 127.0.0.1）；改不了就改用该上游的 VLESS 接入。" >&2
-                            ;;
-                        *)
-                            echo "警告：UDP 关联已建立，但向 1.1.1.1:53 的测试查询无响应；上游可能限制 UDP 目标或存在分片问题，请用手机实测 Wi-Fi Calling。" >&2
-                            ;;
-                    esac
+                    echo "警告：UDP 关联已建立（中继 ${relay}），本次 1.1.1.1:53 DNS 探测未收到响应。" >&2
                     ;;
             esac
             ;;
