@@ -328,9 +328,10 @@ get_ip() {
 }
 
 probe_socks_udp() {
-    local node="$1" report relay e2e
-    report=$(NODE_JSON="$node" python3 - <<'PYEOF'
-import json, os, socket, struct, sys
+    local node="$1" samples="${2:-1}" report
+    report=$(NODE_JSON="$node" UDP_SAMPLES="$samples" python3 - <<'PYEOF'
+import json, os, socket, struct, sys, time
+from collections import Counter
 
 node = json.loads(os.environ["NODE_JSON"])
 if node.get("protocol") != "socks":
@@ -347,6 +348,8 @@ def out(message):
 
 try:
     control = socket.create_connection((host, port), timeout=4)
+except socket.gaierror as error:
+    out("RESOLVE:" + str(error.strerror or error))
 except OSError as error:
     out("CONNECT:" + (error.strerror or "无法建立连接"))
 
@@ -358,6 +361,36 @@ def read_exact(size):
             raise OSError("连接提前关闭")
         data += chunk
     return data
+
+def probe_dns(datagram, header, query):
+    started = time.monotonic()
+    try:
+        datagram.send(header + query)
+    except OSError:
+        return "发包失败", None
+
+    deadline = started + 3
+    offset = len(header)
+    invalid = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        datagram.settimeout(remaining)
+        try:
+            reply = datagram.recv(2048)
+        except socket.timeout:
+            break
+        except OSError:
+            return "接收失败", None
+        if reply.startswith(header) and len(reply) >= offset + 2:
+            # 上一轮晚到的响应不能计入本轮。
+            if reply[offset:offset + 2] != query[:2]:
+                continue
+            if len(reply) >= offset + 12 and reply[offset + 2] & 0x80:
+                return "", (time.monotonic() - started) * 1000
+        invalid = True
+    return ("无效响应" if invalid else "接收超时"), None
 
 with control:
     try:
@@ -391,28 +424,47 @@ with control:
 
     # UDP ASSOCIATE 只在 TCP 控制连接打开期间有效。
     target = host if relay_host in ("0.0.0.0", "::") else relay_host
-    udp_header = b"\x00\x00\x00\x01" + socket.inet_aton("1.1.1.1") + struct.pack("!H", 53)
-    query = os.urandom(2) + struct.pack("!HHHHH", 0x0100, 1, 0, 0, 0)
-    query += b"\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
     try:
         addresses = socket.getaddrinfo(target, relay_port, type=socket.SOCK_DGRAM)
-        family, _, _, _, address = next((item for item in addresses if item[0] == control.family), addresses[0])
+    except socket.gaierror as error:
+        out(f"UDP_WARN:UDP 中继地址解析失败（{target}：{error.strerror or error}）。")
+    family, _, _, _, address = next((item for item in addresses if item[0] == control.family), addresses[0])
+    relay = f"[{relay_host}]:{relay_port}" if ":" in relay_host else f"{relay_host}:{relay_port}"
+    udp_header = b"\x00\x00\x00\x01" + socket.inet_aton("1.1.1.1") + struct.pack("!H", 53)
+    query_body = struct.pack("!HHHHH", 0x0100, 1, 0, 0, 0)
+    query_body += b"\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
+    first_id = int.from_bytes(os.urandom(2), "big")
+    samples = int(os.environ["UDP_SAMPLES"])
+    latencies, failures = [], Counter()
+    try:
         with socket.socket(family, socket.SOCK_DGRAM) as datagram:
-            datagram.settimeout(3)
             datagram.connect(address)
-            datagram.send(udp_header + query)
-            reply = datagram.recv(2048)
-        valid = (len(reply) >= len(udp_header) + 12 and reply.startswith(udp_header + query[:2])
-                 and reply[len(udp_header) + 2] & 0x80)
-        e2e = "ok" if valid else "bad"
-    except OSError:
-        e2e = "no-reply"
-    print(f"ASSOC relay={relay_host}:{relay_port} e2e={e2e}")
+            for attempt in range(samples):
+                if attempt:
+                    time.sleep(0.5)
+                query = struct.pack("!H", (first_id + attempt) & 0xffff) + query_body
+                failure, latency = probe_dns(datagram, udp_header, query)
+                if failure:
+                    failures[failure] += 1
+                else:
+                    latencies.append(latency)
+    except OSError as error:
+        out(f"UDP_WARN:无法设置 UDP 中继套接字（{relay}：{error.strerror or error}）。")
+
+    report = f"UDP DNS 探测（1.1.1.1:53，中继 {relay}）：成功 {len(latencies)}/{samples}"
+    if failures:
+        report += "，" + "，".join(f"{reason} {count} 次" for reason, count in failures.items())
+    if latencies:
+        report += f"，往返最短/平均/最长 {min(latencies):.1f}/{sum(latencies) / len(latencies):.1f}/{max(latencies):.1f} ms"
+    out(f"{'UDP_WARN' if failures else 'UDP'}:{report}。")
 PYEOF
 ) || report="ERROR"
     case "$report" in
         SKIP)
             return 0
+            ;;
+        RESOLVE:*)
+            echo "警告：上游 SOCKS5 ${PARSED_HOST} 地址解析失败（${report#RESOLVE:}）。" >&2
             ;;
         CONNECT:*)
             echo "警告：无法连接上游 SOCKS5 ${PARSED_HOST}:${PARSED_PORT}（${report#CONNECT:}），UDP 未验证。" >&2
@@ -438,20 +490,11 @@ PYEOF
         ASSOC:*)
             echo "警告：上游拒绝 UDP ASSOCIATE（SOCKS5 回复 ${report#ASSOC:}）。" >&2
             ;;
-        ASSOC\ relay=*)
-            relay=${report#*relay=}; relay=${relay%% *}
-            e2e=${report##*e2e=}
-            case "$e2e" in
-                ok)
-                    echo "UDP DNS 探测成功（1.1.1.1:53）。"
-                    ;;
-                bad)
-                    echo "警告：UDP 中继 ${relay} 返回的 DNS 响应无效，UDP 出口未验证。" >&2
-                    ;;
-                *)
-                    echo "警告：UDP 关联已建立（中继 ${relay}），本次 1.1.1.1:53 DNS 探测未收到响应。" >&2
-                    ;;
-            esac
+        UDP:*)
+            echo "${report#UDP:}"
+            ;;
+        UDP_WARN:*)
+            echo "警告：${report#UDP_WARN:}" >&2
             ;;
     esac
 }
@@ -1360,7 +1403,7 @@ check_udp_menu() {
         count=$((count + 1))
         echo "SOCKS5 出站 ${count}: ${host}:${port}"
         PARSED_HOST="$host" PARSED_PORT="$port"
-        probe_socks_udp "$node"
+        probe_socks_udp "$node" 5
     done < <(python3 - "$CONFIG_FILE" <<'PYEOF'
 import json, sys
 for out in json.load(open(sys.argv[1]))["outbounds"]:
