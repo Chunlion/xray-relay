@@ -131,6 +131,7 @@ config = json.load(open(sys.argv[1]))
 assert set(config) == {"log", "inbounds", "outbounds", "routing"}
 assert len(config["inbounds"]) == 1 and len(config["outbounds"]) == 2
 assert [node["port"] for node in config["inbounds"]] == [20001]
+assert config["inbounds"][0]["_remark"] == "VLESS-1"
 assert all(node["protocol"] == "vless" and node["listen"] == "0.0.0.0" for node in config["inbounds"])
 assert all(node["protocol"] == "socks" for node in config["outbounds"])
 servers = [out["settings"]["servers"][0] for out in config["outbounds"]]
@@ -638,9 +639,11 @@ generate_config() {
 (main <<'EOF'
 2
 1
+
 socks5://proxy.example:1080
 
 1
+德国 VLESS #1
 socks5://proxy.example:1080
 
 0
@@ -656,6 +659,13 @@ if grep -Eq 'diagnostic-(user|password|id|private)' "$TMP_DIR/first.out"; then
     echo '首次部署错误提示不得泄露凭据' >&2; exit 1
 fi
 [[ -f "$CONFIG_FILE" ]]
+python3 - "$CONFIG_FILE" "$INFO_FILE" <<'PYEOF'
+import json, sys
+from urllib.parse import unquote, urlsplit
+
+assert json.load(open(sys.argv[1]))["inbounds"][0]["_remark"] == "德国 VLESS #1"
+assert unquote(urlsplit(open(sys.argv[2]).read().strip()).fragment) == "德国 VLESS #1"
+PYEOF
 (
     CONFIG_FILE="$TMP_DIR/socks-first/config.json"
     INFO_FILE="$TMP_DIR/socks-first/nodes.txt"
@@ -669,17 +679,42 @@ fi
 2
 9
 2
+德国 SOCKS5 #1
 socks5://proxy.example:1080
 
 0
 EOF
     grep -q '暂无节点，请选择 2 添加节点。' "$TMP_DIR/socks-first.out"
     grep -q '选项无效。' "$TMP_DIR/socks-first.out"
-    python3 - "$CONFIG_FILE" <<'PYEOF'
+    cp "$CONFIG_FILE" "$TMP_DIR/before-rename.json"
+    cp "$INFO_FILE" "$TMP_DIR/before-rename.links"
+    cp "$CALLS" "$TMP_DIR/before-rename.calls"
+    main > "$TMP_DIR/rename.out" 2>&1 <<'EOF'
+3
+1
+5
+
+5
+德国 SOCKS5 #2
+0
+0
+EOF
+    cmp "$CALLS" "$TMP_DIR/before-rename.calls"
+    python3 - "$CONFIG_FILE" "$TMP_DIR/before-rename.json" "$INFO_FILE" "$TMP_DIR/before-rename.links" <<'PYEOF'
 import json, sys
-config = json.load(open(sys.argv[1]))
+from urllib.parse import unquote, urlsplit
+
+config, original = (json.load(open(path)) for path in sys.argv[1:3])
 assert len(config["inbounds"]) == 1
 assert config["inbounds"][0]["protocol"] == "socks"
+assert original["inbounds"][0]["_remark"] == "德国 SOCKS5 #1"
+assert config["inbounds"][0]["_remark"] == "德国 SOCKS5 #2"
+original["inbounds"][0]["_remark"] = "德国 SOCKS5 #2"
+assert config == original
+link, original_link = (urlsplit(open(path).read().strip()) for path in sys.argv[3:])
+assert unquote(original_link.fragment) == "德国 SOCKS5 #1"
+assert unquote(link.fragment) == "德国 SOCKS5 #2"
+assert link._replace(fragment=original_link.fragment) == original_link
 PYEOF
 )
 if [[ -n "$XRAY_TEST_BIN" ]]; then

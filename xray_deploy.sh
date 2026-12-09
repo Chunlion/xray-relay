@@ -564,6 +564,9 @@ else:
 inbounds, outbounds = config["inbounds"], config["outbounds"]
 rules = config.setdefault("routing", {}).setdefault("rules", [])
 action, entry_tag, outbound_tag = (os.environ[key] for key in ("ACTION", "ENTRY_TAG", "OUTBOUND_TAG"))
+name = os.environ["EDIT_NAME"]
+if action in ("add-vless", "add-socks", "edit-inbound", "rename-inbound") and re.search(r'[\x00-\x1f\x7f]', name):
+    raise SystemExit("名称不能包含控制字符。")
 nodes = [json.loads(node) for node in os.environ["NODES_DATA"].splitlines() if node]
 used = {int(line.split()[3].rsplit(":", 1)[1])
         for line in os.environ["OCCUPIED"].splitlines() if line.strip()}
@@ -604,8 +607,9 @@ if action in ("add-vless", "add-socks"):
     while any(inbound["tag"] == f"{protocol}-in-{index}" for inbound in inbounds):
         index += 1
     entry_tag = f"{protocol}-in-{index}"
+    default_name = "SOCKS5" if protocol == "socks" else "VLESS"
     inbound = {
-        "tag": entry_tag, "_remark": f"VLESS-{index}",
+        "tag": entry_tag, "_remark": name or f"{default_name}-{index}",
         "listen": "::" if ":" in os.environ["VPS_IP"] else "0.0.0.0", "port": port, "protocol": "vless",
         "settings": {"clients": [{"id": os.environ["UUID"], "flow": "xtls-rprx-vision"}], "decryption": "none"},
         "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
@@ -613,7 +617,7 @@ if action in ("add-vless", "add-socks"):
             "privateKey": os.environ["PRIVATE_KEY"], "shortIds": [os.environ["SHORT_ID"]]}}
     }
     if protocol == "socks":
-        inbound.update({"_remark": f"SOCKS5-{index}", "protocol": "socks", "settings": {
+        inbound.update({"protocol": "socks", "settings": {
             "auth": "password", "accounts": [{"user": "relay_" + secrets.token_hex(4),
                                                 "pass": secrets.token_urlsafe(24)}],
             "udp": True, "ip": os.environ["VPS_IP"]}})
@@ -621,6 +625,11 @@ if action in ("add-vless", "add-socks"):
     inbounds.append(inbound)
     added = add_outbounds(f"socks5-{entry_tag}-")
     rules.append({"type": "field", "inboundTag": [entry_tag], "outboundTag": added[0]["tag"]})
+elif action == "rename-inbound":
+    inbound = next((item for item in inbounds if item["tag"] == entry_tag), None)
+    if not inbound or not name:
+        raise SystemExit("请选择节点并输入新名称。")
+    inbound["_remark"] = name
 elif action == "delete-inbound":
     inbound = next((item for item in inbounds if item["tag"] == entry_tag), None)
     if not inbound:
@@ -722,10 +731,7 @@ else:
             if port != inbound["port"] and (port in used or any(item["port"] == port for item in inbounds)):
                 raise SystemExit("端口已被占用。")
             inbound["port"] = port
-        name = os.environ["EDIT_NAME"]
         if name:
-            if re.search(r'[\x00-\x1f\x7f]', name):
-                raise SystemExit("名称不能包含控制字符。")
             inbound["_remark"] = name
         listen = os.environ["EDIT_LISTEN"]
         if listen:
@@ -1217,6 +1223,27 @@ apply_change() {
         rm -f -- "$NEW_CONFIG"
         return 1
     fi
+    if [[ "$action" == rename-inbound ]]; then
+        if [[ -f "$INFO_FILE" ]]; then
+            python3 - "$CONFIG_FILE" "$INFO_FILE" "$2" <<'PYEOF' || return 1
+import json, sys
+from urllib.parse import quote, urlsplit
+
+config = json.load(open(sys.argv[1]))
+inbound = next(node for node in config["inbounds"] if node["tag"] == sys.argv[3])
+with open(sys.argv[2], "r+") as file:
+    links = file.readlines()
+    for index, link in enumerate(links):
+        if urlsplit(link.strip()).port == inbound["port"]:
+            links[index] = link.rstrip("\n").split("#", 1)[0] + "#" + quote(inbound["_remark"]) + "\n"
+    file.seek(0)
+    file.writelines(links)
+    file.truncate()
+PYEOF
+        fi
+        echo "节点已重命名。"
+        return 0
+    fi
     if [[ "$action" == delete-inbound ]] && python3 -c 'import json,sys; sys.exit(bool(json.load(open(sys.argv[1]))["inbounds"]))' "$CONFIG_FILE"; then
         if ! service_control stop || ! service_control disable; then
             cp -a "$CONFIG_BACKUP" "$CONFIG_FILE" || return 1
@@ -1258,11 +1285,12 @@ PYEOF
 }
 
 deploy_inbound() {
-    local protocol="${1:-vless}"
+    local protocol="${1:-vless}" EDIT_NAME
     echo "创建 ${protocol^^} 入站，可输入多个 SOCKS5 / VLESS 出站，第一条为当前出口。"
     if [[ "$protocol" == socks ]]; then
         echo "SOCKS5 自动生成账号和密码，传输不加密。"
     fi
+    prompt_read EDIT_NAME -p "节点名称（回车使用默认名称）: " || return 1
     collect_nodes || return 1
     echo "正在获取 VPS 公网 IP..."
     VPS_IP=$(get_ip) || return 1
@@ -1315,6 +1343,7 @@ add_node_menu() {
 
 manage_node_menu() {
     local choice raw action protocol_choice current_protocol
+    local EDIT_NAME EDIT_PORT EDIT_LISTEN EDIT_PROTOCOL
     select_entry || return 0
     while true; do
         clear_screen
@@ -1327,6 +1356,7 @@ manage_node_menu() {
         echo "2) 切换当前出站"
         echo "3) 编辑出站"
         echo "4) 编辑入站（名称 / 端口 / 监听 / 协议）"
+        echo "5) 重命名节点"
         echo "0) 返回主菜单"
         echo
         prompt_read choice -p "选择: " || return 0
@@ -1375,6 +1405,11 @@ manage_node_menu() {
                 fi
                 VPS_IP=$(get_ip) || continue
                 action=edit-inbound
+                ;;
+            5)
+                prompt_read EDIT_NAME -p "新名称（回车取消）: " || continue
+                [[ -n "$EDIT_NAME" ]] || continue
+                action=rename-inbound
                 ;;
             *) echo "选项无效。" >&2; continue ;;
         esac
