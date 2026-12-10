@@ -124,7 +124,8 @@ if raw.startswith("vless://"):
     if len(query) != len(pairs):
         fail("VLESS 参数不能重复")
     allowed = {"type", "security", "encryption", "flow", "sni", "fp", "pbk", "sid", "spx",
-               "alpn", "allowInsecure", "host", "path", "serviceName", "mode", "authority", "headerType"}
+               "alpn", "allowInsecure", "host", "path", "serviceName", "mode", "authority", "headerType",
+               "support-x25519mlkem768"}
     if query.keys() - allowed:
         fail("VLESS 链接包含尚不支持的参数")
     network = query.get("type", "tcp")
@@ -149,6 +150,7 @@ if raw.startswith("vless://"):
         user["flow"] = flow
     stream = {"network": network, "security": security}
     if security == "reality":
+        # support-x25519mlkem768 是 Mihomo 的链接提示，Xray 自行协商。
         key, sid = query.get("pbk", ""), query.get("sid", "")
         if not re.fullmatch(r'[A-Za-z0-9_-]{43}', key):
             fail("REALITY 需要有效的 pbk 公钥")
@@ -946,22 +948,25 @@ PYEOF
 
 print_result() {
     VPS_IP="$VPS_IP" XRAY_BIN="$XRAY_BIN" CLIENT_FP="$CLIENT_FP" \
-    python3 - "$CONFIG_FILE" "$INFO_FILE" <<'PYEOF'
+    python3 - "$CONFIG_FILE" "$INFO_FILE" "${1:-}" <<'PYEOF'
 import json, os, re, subprocess, sys
 from urllib.parse import urlencode, quote
 config = json.load(open(sys.argv[1]))
+tag = sys.argv[3]
 host = os.environ["VPS_IP"]
 if ":" in host:
     host = f"[{host}]"
 lines = []
 for index, inbound in enumerate(config["inbounds"], 1):
-    name = inbound.get("_remark", f"{inbound['protocol'].upper()}-{index}")
+    if tag and inbound["tag"] != tag:
+        continue
+    name = inbound.get("_remark", tag or f"{inbound['protocol'].upper()}-{index}")
     if inbound["protocol"] == "socks":
         account = inbound["settings"]["accounts"][0]
         user, password = (quote(account[key], safe="") for key in ("user", "pass"))
         lines.append(f"socks5://{user}:{password}@{host}:{inbound['port']}#{quote(name)}")
         continue
-    if inbound["protocol"] != "vless":
+    if inbound["protocol"] != "vless" or inbound.get("streamSettings", {}).get("security") != "reality":
         continue
     reality = inbound["streamSettings"]["realitySettings"]
     try:
@@ -976,9 +981,15 @@ for index, inbound in enumerate(config["inbounds"], 1):
         raise SystemExit("无法生成节点链接：Xray 未返回公钥。")
     query = urlencode({"encryption": "none", "flow": "xtls-rprx-vision", "security": "reality",
                        "sni": reality["serverNames"][0], "fp": os.environ["CLIENT_FP"],
-                       "pbk": public_key[1], "sid": reality["shortIds"][0], "type": "tcp"})
+                       "pbk": public_key[1], "sid": reality["shortIds"][0], "type": "tcp",
+                       "support-x25519mlkem768": "true"})
     uuid = inbound["settings"]["clients"][0]["id"]
     lines.append(f"vless://{uuid}@{host}:{inbound['port']}?{query}#{quote(name)}")
+if tag:
+    if not lines:
+        raise SystemExit(1)
+    print(lines[0])
+    sys.exit(0)
 with open(sys.argv[2], "w") as file:
     file.write("\n".join(lines) + "\n")
 os.chmod(sys.argv[2], 0o600)
@@ -1087,45 +1098,12 @@ PYEOF
 
 render_link() {
     local tag="$1"
+    [[ -n "$tag" ]] || return 1
     [[ -n "${XRAY_BIN:-}" && -x "$XRAY_BIN" ]] || return 1
     if [[ -z "${VPS_IP:-}" ]]; then
         VPS_IP=$(get_ip) || return 1
     fi
-    VPS_IP="$VPS_IP" XRAY_BIN="$XRAY_BIN" CLIENT_FP="$CLIENT_FP" \
-        python3 - "$CONFIG_FILE" "$tag" <<'PYEOF'
-import json, os, re, subprocess, sys
-from urllib.parse import urlencode, quote
-
-config = json.load(open(sys.argv[1]))
-inbound = next((item for item in config["inbounds"] if item["tag"] == sys.argv[2]), None)
-if not inbound:
-    raise SystemExit(1)
-host = os.environ["VPS_IP"]
-if ":" in host:
-    host = f"[{host}]"
-name = inbound.get("_remark", inbound["tag"])
-if inbound["protocol"] == "socks":
-    account = inbound["settings"]["accounts"][0]
-    user, password = (quote(account[key], safe="") for key in ("user", "pass"))
-    print(f"socks5://{user}:{password}@{host}:{inbound['port']}#{quote(name)}")
-    sys.exit(0)
-reality = inbound["streamSettings"]["realitySettings"]
-try:
-    key = subprocess.run([os.environ["XRAY_BIN"], "x25519", "-i", reality["privateKey"]],
-                         capture_output=True, text=True)
-except OSError:
-    raise SystemExit(1)
-if key.returncode:
-    raise SystemExit(1)
-public_key = re.search(r'^(?:Public\s*Key|Password[^:]*):\s*(\S+)', key.stdout, re.I | re.M)
-if not public_key:
-    raise SystemExit(1)
-query = urlencode({"encryption": "none", "flow": "xtls-rprx-vision", "security": "reality",
-                   "sni": reality["serverNames"][0], "fp": os.environ["CLIENT_FP"],
-                   "pbk": public_key[1], "sid": reality["shortIds"][0], "type": "tcp"})
-uuid = inbound["settings"]["clients"][0]["id"]
-print(f"vless://{uuid}@{host}:{inbound['port']}?{query}#{quote(name)}")
-PYEOF
+    print_result "$tag" 2>/dev/null
 }
 
 select_entry() {

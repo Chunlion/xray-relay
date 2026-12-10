@@ -165,6 +165,8 @@ fi
 print_result > "$TMP_DIR/result.out"
 [[ $(stat -c %a "$INFO_FILE") == 600 ]]
 cp "$INFO_FILE" "$TMP_DIR/before-derive.links"
+[[ "$(render_link vless-in-1)" == "$(<"$INFO_FILE")" ]]
+cmp "$INFO_FILE" "$TMP_DIR/before-derive.links"
 if FAIL_DERIVE=1 print_result > "$TMP_DIR/derive-failed.out" 2>&1; then
     echo '派生失败不得报告成功' >&2; exit 1
 fi
@@ -187,6 +189,7 @@ for inbound, link in zip(config["inbounds"], links):
     query = parse_qs(url.query)
     assert query["security"] == ["reality"] and query["flow"] == ["xtls-rprx-vision"]
     assert query["pbk"] and query["sid"] == inbound["streamSettings"]["realitySettings"]["shortIds"]
+    assert query["support-x25519mlkem768"] == ["true"]
 PYEOF
 MODE=rollback RESTARTS=0
 printf '%s\n' '{"broken":true}' > "$CONFIG_FILE"
@@ -482,6 +485,7 @@ account = node["settings"]["accounts"][0]
 assert account["user"] and len(account["pass"]) >= 24
 link = urlsplit(open(sys.argv[3]).read().splitlines()[-1])
 assert link.scheme == "socks5" and link.port == 22001
+assert not link.query
 assert unquote(link.username) == account["user"] and unquote(link.password) == account["pass"]
 assert current["routing"]["rules"][-1]["outboundTag"] == "socks5-socks-in-1-1"
 PYEOF

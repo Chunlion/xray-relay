@@ -43,6 +43,7 @@ print(f"PASS: SOCKS5 解析 {len(valid) + len(invalid)} 个用例")
 base = "vless://cb6b52d1-b85f-4e90-895a-c477e88a5139@[2001:db8::1]:443?"
 cases = [
     ("type=tcp&security=reality&pbk=" + "A" * 43 + "&sid=0123&flow=xtls-rprx-vision&sni=example.com", "tcp", "reality"),
+    ("type=tcp&security=reality&pbk=" + "A" * 43 + "&sid=0123&support-x25519mlkem768=true", "tcp", "reality"),
     ("type=raw&security=tls&sni=example.com&alpn=h2%2Chttp%2F1.1", "tcp", "tls"),
     ("type=ws&security=tls&host=cdn.example&path=%2Frelay", "ws", "tls"),
     ("type=grpc&security=tls&serviceName=relay&mode=multi", "grpc", "tls"),
