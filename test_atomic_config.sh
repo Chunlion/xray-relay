@@ -249,6 +249,40 @@ assert len(config["inbounds"]) == 2 and len(config["outbounds"]) == 4
 assert [node["port"] for node in config["inbounds"]] == [20001, 20003]
 assert open(sys.argv[3]).read().splitlines()[0] == open(sys.argv[2]).read().strip()
 PYEOF
+(
+    apply_change() { echo "取消或重复选择不应修改配置" >&2; exit 1; }
+    manage_menu > "$TMP_DIR/cancel.out" 2>&1 <<'EOF'
+3
+abc
+9999999999999999999999999
+1
+2
+01
+9
+1
+4
+discard
+
+
+9
+0
+1
+socks5://proxy.example:1080
+0
+0
+4
+1
+
+5
+1
+n
+0
+EOF
+    [[ $(grep -c '编号无效' "$TMP_DIR/cancel.out") == 4 ]]
+    grep -q '已是当前出口' "$TMP_DIR/cancel.out"
+    grep -q '协议选项无效' "$TMP_DIR/cancel.out"
+    [[ $(grep -c '即将删除' "$TMP_DIR/cancel.out") == 2 ]]
+)
 manage_menu > "$TMP_DIR/menu.out" <<'EOF'
 3
 1
@@ -263,6 +297,7 @@ socks5://edited.example:1084
 0
 5
 3
+y
 0
 EOF
 python3 - "$CONFIG_FILE" "$TMP_DIR/two-vless.json" <<'PYEOF'
@@ -297,6 +332,7 @@ fi
 0
 4
 1
+yes
 0
 EOF
     python3 - "$CONFIG_FILE" "$TMP_DIR/two-vless.json" "$INFO_FILE" "$TMP_DIR/links-before-delete.txt" <<'PYEOF'
@@ -318,6 +354,7 @@ PYEOF
     manage_menu > "$TMP_DIR/delete-final-menu.out" <<'EOF'
 4
 1
+Y
 0
 EOF
     python3 - "$CONFIG_FILE" <<'PYEOF'
@@ -618,6 +655,10 @@ fi
 if collect_nodes </dev/null > "$TMP_DIR/eof.out" 2>&1; then
     echo '空输入不得部署' >&2; exit 1
 fi
+if collect_nodes <<< 'socks5://proxy.example:1080' > "$TMP_DIR/partial.out" 2>&1; then
+    echo '输入中断不得提交已录入的出站' >&2; exit 1
+fi
+[[ ${#NODES[@]} == 0 ]]
 # 首次运行展示菜单，失败后可重试，成功后进入管理菜单。
 CONFIG_FILE="$TMP_DIR/first/config.json"
 INFO_FILE="$TMP_DIR/first/nodes.txt"

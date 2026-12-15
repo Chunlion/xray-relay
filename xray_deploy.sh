@@ -506,17 +506,23 @@ PYEOF
 collect_nodes() {
     local raw
     NODES=()
-    echo "逐行粘贴 SOCKS5 或 VLESS 出站链接，输入隐藏；全部输入后按空回车结束。"
+    echo "逐行粘贴 SOCKS5 或 VLESS 出站链接，输入隐藏。空回车完成，0 取消本次录入。"
     while true; do
         if ! prompt_read raw -s -p "出站 [$(( ${#NODES[@]} + 1 ))]: "; then
             echo
-            break
+            echo "输入中断，已取消本次录入。" >&2
+            NODES=()
+            return 2
         fi
         echo
+        if [[ "$raw" == 0 ]]; then
+            NODES=()
+            return 2
+        fi
         [[ -n "$raw" ]] || break
         if parse_outbound_raw "$raw"; then
             NODES+=("$PARSED_NODE")
-            echo "已添加出站 ${#NODES[@]}: ${PARSED_HOST}:${PARSED_PORT}"
+            echo "已录入出站 ${#NODES[@]}: ${PARSED_HOST}:${PARSED_PORT}"
             if [[ -t 0 ]]; then
                 probe_socks_udp "$PARSED_NODE"
             fi
@@ -1028,20 +1034,21 @@ PYEOF
 }
 
 show_nodes() {
-    python3 - "$CONFIG_FILE" <<'PYEOF'
+    python3 - "$CONFIG_FILE" "${1:-}" <<'PYEOF'
 import json, os, sys
 
-if not os.path.isfile(sys.argv[1]):
-    print("暂无节点，请先新增 VLESS 或 SOCKS5 节点。")
-    sys.exit(0)
-config = json.load(open(sys.argv[1]))
+config = json.load(open(sys.argv[1])) if os.path.isfile(sys.argv[1]) else {"inbounds": []}
 inbounds = [item for item in config["inbounds"] if item.get("protocol") in ("vless", "socks")]
 rules = config.get("routing", {}).get("rules", [])
 if not inbounds:
+    if sys.argv[2] == "select":
+        sys.exit(0)
     print("暂无节点，请先新增 VLESS 或 SOCKS5 节点。")
     sys.exit(0)
 for index, inbound in enumerate(inbounds, 1):
     tag = inbound["tag"]
+    if sys.argv[2] == "select":
+        print(tag, end="\x1f")
     label = (f"节点 {index}) {inbound.get('_remark', tag)}  "
              f"{str(inbound.get('protocol', '-')).upper()} :{inbound.get('port', '-')}")
     rule = next((item for item in rules if tag in item.get("inboundTag", [])), None)
@@ -1138,34 +1145,34 @@ render_link() {
     print_result "$tag" 2>/dev/null
 }
 
+prompt_index() {
+    local limit="$2"
+    while prompt_read number -p "$1（1-$limit，0 或回车返回）: "; do
+        [[ -n "$number" && "$number" != 0 ]] || return 1
+        if [[ "$number" =~ ^[1-9][0-9]*$ ]] &&
+            (( ${#number} <= ${#limit} && number <= limit )); then
+            return 0
+        fi
+        echo "编号无效，请输入 1-$limit，或输入 0 返回。" >&2
+    done
+    return 1
+}
+
 select_entry() {
-    local number
-    if ! has_nodes; then
-        show_nodes
-        return 1
-    fi
-    show_nodes || return 1
-    echo
-    prompt_read number -p "${1:-节点编号（0 返回）}: " || return 1
-    [[ -n "$number" && "$number" != 0 ]] || return 1
-    if [[ ! "$number" =~ ^[1-9][0-9]*$ ]]; then
-        echo "编号无效。" >&2
+    local number choices row
+    local -a items=()
+    choices=$(show_nodes select) || return 1
+    if [[ -z "$choices" ]]; then
+        echo "暂无节点，请选择 2 添加节点。" >&2
         pause_return
         return 1
     fi
-    SELECTED_ENTRY=$(python3 - "$CONFIG_FILE" "$number" <<'PYEOF'
-import json, sys
-config = json.load(open(sys.argv[1]))
-inbounds = [item for item in config["inbounds"] if item.get("protocol") in ("vless", "socks")]
-index = int(sys.argv[2]) - 1
-if index >= len(inbounds):
-    raise SystemExit("入站编号无效。")
-print(inbounds[index]["tag"])
-PYEOF
-) || {
-        pause_return
-        return 1
-    }
+    while IFS= read -r row; do
+        items+=("$row")
+        printf '%s\n' "${row#*$'\x1f'}"
+    done <<< "$choices"
+    prompt_index "${1:-节点编号}" "${#items[@]}" || return 1
+    IFS=$'\x1f' read -r SELECTED_ENTRY SELECTED_LABEL <<< "${items[number-1]}"
 }
 
 inbound_protocol() {
@@ -1227,19 +1234,8 @@ PYEOF
         IFS=$'\x1f' read -r entry_tag outbound_tag label current <<< "$row"
         printf '%s) %s\n' "$((++index))" "$label"
     done <<< "$choices"
-    prompt_read number -p "出站编号（0 返回）: " || return 1
-    [[ -n "$number" && "$number" != 0 ]] || return 1
-    if [[ ! "$number" =~ ^[1-9][0-9]*$ ]]; then
-        echo "编号无效。" >&2
-        pause_return
-        return 1
-    fi
-    if (( ${#number} > 9 || number > ${#items[@]} )); then
-        echo "出站编号无效。" >&2
-        pause_return
-        return 1
-    fi
-    IFS=$'\x1f' read -r SELECTED_ENTRY SELECTED_OUTBOUND label SELECTED_OUTBOUND_CURRENT <<< "${items[number-1]}"
+    prompt_index "出站编号" "${#items[@]}" || return 1
+    IFS=$'\x1f' read -r SELECTED_ENTRY SELECTED_OUTBOUND SELECTED_LABEL SELECTED_OUTBOUND_CURRENT <<< "${items[number-1]}"
 }
 
 service_definition_matches() {
@@ -1340,7 +1336,7 @@ deploy_inbound() {
     if [[ "$protocol" == socks ]]; then
         echo "SOCKS5 自动生成账号和密码，传输不加密。"
     fi
-    prompt_read EDIT_NAME -p "节点名称（回车使用默认名称）: " || return 1
+    prompt_read EDIT_NAME -p "节点名称（回车使用默认名称）: " || return 2
     collect_nodes || return $?
     echo "正在获取 VPS 公网 IP..."
     VPS_IP=$(get_ip) || return 1
@@ -1380,11 +1376,7 @@ add_node_menu() {
         esac
         status=0
         deploy_inbound "$protocol" || status=$?
-        if (( status == 0 )); then
-            pause_return
-            return 0
-        fi
-        if (( status == 2 )); then
+        if (( status == 0 || status == 2 )); then
             pause_return
             return 0
         fi
@@ -1395,6 +1387,7 @@ add_node_menu() {
 
 manage_node_menu() {
     local choice raw action protocol_choice current_protocol
+    local SELECTED_ENTRY SELECTED_LABEL SELECTED_OUTBOUND SELECTED_OUTBOUND_CURRENT
     local EDIT_NAME EDIT_PORT EDIT_LISTEN EDIT_PROTOCOL
     select_entry || return 0
     while true; do
@@ -1417,7 +1410,10 @@ manage_node_menu() {
         case "$choice" in
             0) return 0 ;;
             1)
-                collect_nodes || continue
+                if ! collect_nodes; then
+                    pause_return
+                    continue
+                fi
                 action=add-outbounds
                 ;;
             2|3)
@@ -1430,13 +1426,9 @@ manage_node_menu() {
                     fi
                     action=switch-outbound
                 else
-                    prompt_read raw -s -p "新的 SOCKS5 / VLESS 链接: " || continue
+                    prompt_read raw -s -p "新的 SOCKS5 / VLESS 链接（0 或回车取消）: " || return 0
                     echo
-                    if [[ -z "$raw" ]]; then
-                        echo "未输入链接，已取消编辑。"
-                        pause_return
-                        continue
-                    fi
+                    [[ -n "$raw" && "$raw" != 0 ]] || continue
                     if ! parse_outbound_raw "$raw"; then
                         echo "格式错误: $PARSE_ERROR" >&2
                         pause_return
@@ -1448,20 +1440,19 @@ manage_node_menu() {
                 ;;
             4)
                 current_protocol=$(inbound_protocol "$SELECTED_ENTRY") || continue
-                prompt_read EDIT_NAME -p "新名称（回车保留）: " || continue
-                prompt_read EDIT_PORT -p "新端口（回车保留）: " || continue
-                prompt_read EDIT_LISTEN -p "监听地址（回车保留，0.0.0.0 / :: / IP）: " || continue
-                prompt_read protocol_choice -p "协议（回车保留，1 VLESS，2 SOCKS5）: " || continue
-                case "$protocol_choice" in
-                    0|"") EDIT_PROTOCOL="" ;;
-                    1) EDIT_PROTOCOL=vless ;;
-                    2) EDIT_PROTOCOL=socks ;;
-                    *)
-                        echo "协议选项无效。" >&2
-                        pause_return
-                        continue
-                        ;;
-                esac
+                prompt_read EDIT_NAME -p "新名称（回车保留）: " || return 0
+                prompt_read EDIT_PORT -p "新端口（回车保留）: " || return 0
+                prompt_read EDIT_LISTEN -p "监听地址（回车保留，0.0.0.0 / :: / IP）: " || return 0
+                while true; do
+                    prompt_read protocol_choice -p "协议（回车保留，1 VLESS，2 SOCKS5，0 取消全部编辑）: " || return 0
+                    case "$protocol_choice" in
+                        0) continue 2 ;;
+                        "") EDIT_PROTOCOL=""; break ;;
+                        1) EDIT_PROTOCOL=vless; break ;;
+                        2) EDIT_PROTOCOL=socks; break ;;
+                        *) echo "协议选项无效。" >&2 ;;
+                    esac
+                done
                 if [[ -z "$EDIT_NAME" && -z "$EDIT_PORT" && -z "$EDIT_LISTEN" ]] &&
                     [[ -z "$EDIT_PROTOCOL" || "$EDIT_PROTOCOL" == "$current_protocol" ]]; then
                     echo "未做任何修改。"
@@ -1484,7 +1475,7 @@ manage_node_menu() {
                 action=edit-inbound
                 ;;
             5)
-                prompt_read EDIT_NAME -p "新名称（回车取消）: " || continue
+                prompt_read EDIT_NAME -p "新名称（回车取消）: " || return 0
                 [[ -n "$EDIT_NAME" ]] || continue
                 action=rename-inbound
                 ;;
@@ -1502,7 +1493,8 @@ manage_node_menu() {
 }
 
 browse_menu() {
-    select_entry "${1:-节点编号查看详情（0 返回）}" || return 0
+    local SELECTED_ENTRY SELECTED_LABEL
+    select_entry "${1:-节点编号查看详情}" || return 0
     clear_screen
     show_node_detail "$SELECTED_ENTRY" || true
     pause_return
@@ -1535,7 +1527,8 @@ PYEOF
 }
 
 manage_menu() {
-    local choice action
+    local choice action answer
+    local SELECTED_ENTRY SELECTED_LABEL SELECTED_OUTBOUND SELECTED_OUTBOUND_CURRENT
     while true; do
         clear_screen
         echo "=============================================="
@@ -1552,44 +1545,39 @@ manage_menu() {
         echo "0) 退出"
         echo
         prompt_read choice -p "选择: " || return 0
+        if [[ "$choice" == 5 || "$choice" == 7 ]] && ! has_nodes; then
+            echo "暂无节点，请选择 2 添加节点。" >&2
+            pause_return
+            continue
+        fi
         case "$choice" in
             0) return 0 ;;
-            2) add_node_menu; continue ;;
-            1|3|4|5|6|7)
-                if ! has_nodes; then
-                    echo "暂无节点，请选择 2 添加节点。" >&2
-                    pause_return
-                    continue
-                fi
-                ;;
-            *)
-                echo "选项无效。" >&2
-                pause_return
-                continue
-                ;;
-        esac
-        case "$choice" in
             1) browse_menu; continue ;;
+            2) add_node_menu; continue ;;
             3) manage_node_menu; continue ;;
             4|5)
                 SELECTED_ENTRY="" SELECTED_OUTBOUND="" SELECTED_OUTBOUND_CURRENT=""
                 if [[ "$choice" == 4 ]]; then
                     echo "选择要删除的节点，将一并删除它的专用出站。"
-                    select_entry "删除节点编号（0 返回）" || continue
+                    select_entry "删除节点编号" || continue
                     action=delete-inbound
                 else
                     echo "选择要删除的出站；删除当前出口会切换到剩余出站。唯一出站不列出，需删整条节点请选择主菜单 4。"
                     select_outbound delete || continue
                     action=delete-outbound
                 fi
+                echo "即将删除：$SELECTED_LABEL"
+                prompt_read answer -p "确认删除？[y/N] " || return 0
+                [[ "${answer,,}" == y || "${answer,,}" == yes ]] || continue
                 if apply_change "$action" "$SELECTED_ENTRY" "$SELECTED_OUTBOUND"; then
                     show_nodes
                 else
                     echo "删除失败，请根据以上错误重试。" >&2
                 fi
                 ;;
-            6) browse_menu "节点编号查看链接与详情（0 返回）"; continue ;;
+            6) browse_menu "节点编号查看链接与详情"; continue ;;
             7) check_udp_menu ;;
+            *) echo "选项无效。" >&2 ;;
         esac
         pause_return
     done
