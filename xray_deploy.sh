@@ -12,6 +12,8 @@ REALITY_HOSTS=(www.bosch.com www.miele.com www.nespresso.com www.schaeffler.com
     www.siemens.com www.kuka.com)
 REALITY_SERVER_NAME="${REALITY_SERVER_NAME:-}"
 REALITY_DEST="${REALITY_DEST:-}"
+REALITY_SERVER_NAME_ENV="$REALITY_SERVER_NAME"
+REALITY_DEST_ENV="$REALITY_DEST"
 SNI_BLOCKED=(google.com youtube.com facebook.com amazon.com wikipedia.org twitter.com
     instagram.com netflix.com microsoft.com apple.com cloudflare.com akamai.com
     fastly.com cloudfront.net bing.com yahoo.com github.com openai.com tiktok.com
@@ -524,7 +526,7 @@ collect_nodes() {
     done
     if (( ${#NODES[@]} == 0 )); then
         echo "未输入出站，操作取消。" >&2
-        return 1
+        return 2
     fi
 }
 
@@ -542,6 +544,8 @@ generate_keys() {
 }
 
 generate_vless_identity() {
+    REALITY_SERVER_NAME="$REALITY_SERVER_NAME_ENV"
+    REALITY_DEST="$REALITY_DEST_ENV"
     generate_keys || return 1
     if [[ -z "$REALITY_SERVER_NAME" ]]; then
         REALITY_SERVER_NAME="${REALITY_HOSTS[RANDOM % ${#REALITY_HOSTS[@]}]}"
@@ -1201,7 +1205,8 @@ for inbound in config["inbounds"]:
         target = out["tag"]
         if servers and servers[0].get("address") and servers[0].get("port"):
             server = servers[0]
-            target = f"{server['address']}:{server['port']}"
+            address = f"[{server['address']}]" if ":" in server["address"] else server["address"]
+            target = f"{address}:{server['port']}"
         is_current = out["tag"] == rule["outboundTag"]
         current = " [当前出口]" if is_current else ""
         label = f"{inbound.get('_remark', tag)} :{inbound['port']} → {protocol.upper()} {target}{current}"
@@ -1237,10 +1242,29 @@ PYEOF
     IFS=$'\x1f' read -r SELECTED_ENTRY SELECTED_OUTBOUND label SELECTED_OUTBOUND_CURRENT <<< "${items[number-1]}"
 }
 
+service_definition_matches() {
+    [[ -f "$SERVICE_FILE" ]] || return 1
+    if [[ "$SERVICE_MANAGER" == openrc ]]; then
+        grep -Fq "$XRAY_BIN" "$SERVICE_FILE" && grep -Fq "$CONFIG_FILE" "$SERVICE_FILE"
+    else
+        grep -Fxq "ExecStart=\"$XRAY_BIN\" run -config \"$CONFIG_FILE\"" "$SERVICE_FILE"
+    fi
+}
+
 apply_change() {
     local action="$1"
     NEW_CONFIG=$(mktemp "${CONFIG_FILE}.new.XXXXXX") || return 1
-    if ! generate_config "$NEW_CONFIG" "$@" || ! validate_and_install_config "$NEW_CONFIG"; then
+    if ! generate_config "$NEW_CONFIG" "$@"; then
+        rm -f -- "$NEW_CONFIG"
+        return 1
+    fi
+    if [[ -f "$CONFIG_FILE" ]] && cmp -s "$NEW_CONFIG" "$CONFIG_FILE" &&
+        service_definition_matches; then
+        rm -f -- "$NEW_CONFIG"
+        echo "配置未变化。"
+        return 0
+    fi
+    if ! validate_and_install_config "$NEW_CONFIG"; then
         rm -f -- "$NEW_CONFIG"
         return 1
     fi
@@ -1317,7 +1341,7 @@ deploy_inbound() {
         echo "SOCKS5 自动生成账号和密码，传输不加密。"
     fi
     prompt_read EDIT_NAME -p "节点名称（回车使用默认名称）: " || return 1
-    collect_nodes || return 1
+    collect_nodes || return $?
     echo "正在获取 VPS 公网 IP..."
     VPS_IP=$(get_ip) || return 1
     echo "正在检查 Xray 核心..."
@@ -1336,7 +1360,7 @@ deploy_inbound() {
 }
 
 add_node_menu() {
-    local choice protocol
+    local choice protocol status
     while true; do
         clear_screen
         echo "添加节点 — 选择入站协议"
@@ -1354,7 +1378,13 @@ add_node_menu() {
                 continue
                 ;;
         esac
-        if deploy_inbound "$protocol"; then
+        status=0
+        deploy_inbound "$protocol" || status=$?
+        if (( status == 0 )); then
+            pause_return
+            return 0
+        fi
+        if (( status == 2 )); then
             pause_return
             return 0
         fi
@@ -1479,7 +1509,7 @@ browse_menu() {
 }
 
 check_udp_menu() {
-    local host port node count=0
+    local host port node count=0 display_host
     if [[ ! -f "$CONFIG_FILE" ]]; then
         echo "暂无节点，请选择 2 添加节点。"
         return 0
@@ -1487,7 +1517,9 @@ check_udp_menu() {
     while IFS=$'\t' read -r host port node; do
         [[ -n "$node" ]] || continue
         count=$((count + 1))
-        echo "SOCKS5 出站 ${count}: ${host}:${port}"
+        display_host="$host"
+        [[ "$host" != *:* ]] || display_host="[$host]"
+        echo "SOCKS5 出站 ${count}: ${display_host}:${port}"
         PARSED_HOST="$host" PARSED_PORT="$port"
         probe_socks_udp "$node" 5
     done < <(python3 - "$CONFIG_FILE" <<'PYEOF'
@@ -1566,7 +1598,7 @@ manage_menu() {
 main() {
     preflight_check
     trap '[[ -z "$NEW_CONFIG" ]] || rm -f -- "$NEW_CONFIG"' EXIT
-    if [[ -f "$CONFIG_FILE" ]]; then
+    if has_nodes; then
         install_xray
     fi
     manage_menu
