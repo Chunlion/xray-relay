@@ -541,6 +541,19 @@ generate_keys() {
     SHORT_ID=$(python3 -c 'import secrets; print(secrets.token_hex(8))') || return 1
 }
 
+generate_vless_identity() {
+    generate_keys || return 1
+    if [[ -z "$REALITY_SERVER_NAME" ]]; then
+        REALITY_SERVER_NAME="${REALITY_HOSTS[RANDOM % ${#REALITY_HOSTS[@]}]}"
+    elif ! validate_sni "$REALITY_SERVER_NAME"; then
+        echo "REALITY_SERVER_NAME 不是合法域名，或属于过于大众化的站点：${REALITY_SERVER_NAME}" >&2
+        echo "请换成具体站点的域名，例如 www.bosch.com。" >&2
+        return 1
+    fi
+    REALITY_DEST="${REALITY_DEST:-${REALITY_SERVER_NAME}:443}"
+    echo "REALITY 回落目标: ${REALITY_SERVER_NAME}"
+}
+
 generate_config() {
     local target="$1" action="${2:-add-vless}" entry="${3:-}" outbound="${4:-}" occupied occupied_udp
     local reality_name="${REALITY_SERVER_NAME:-${REALITY_HOSTS[0]}}"
@@ -1001,10 +1014,22 @@ if any(inbound["protocol"] == "socks" for inbound in config["inbounds"]):
 PYEOF
 }
 
-show_nodes() {
+has_nodes() {
+    [[ -f "$CONFIG_FILE" ]] || return 1
     python3 - "$CONFIG_FILE" <<'PYEOF'
 import json, sys
+config = json.load(open(sys.argv[1]))
+sys.exit(0 if any(item.get("protocol") in ("vless", "socks") for item in config.get("inbounds", [])) else 1)
+PYEOF
+}
 
+show_nodes() {
+    python3 - "$CONFIG_FILE" <<'PYEOF'
+import json, os, sys
+
+if not os.path.isfile(sys.argv[1]):
+    print("暂无节点，请先新增 VLESS 或 SOCKS5 节点。")
+    sys.exit(0)
 config = json.load(open(sys.argv[1]))
 inbounds = [item for item in config["inbounds"] if item.get("protocol") in ("vless", "socks")]
 rules = config.get("routing", {}).get("rules", [])
@@ -1049,7 +1074,10 @@ def field(source, key):
     item = source.get(key) if isinstance(source, dict) else None
     return "-" if item in (None, "", [], {}) else item
 
-index = config["inbounds"].index(inbound) + 1
+managed = [item for item in config["inbounds"] if item.get("protocol") in ("vless", "socks")]
+index = next((number for number, item in enumerate(managed, 1) if item is inbound), None)
+if index is None:
+    index = config["inbounds"].index(inbound) + 1
 print(f"节点 {index}) {inbound.get('_remark', tag)}")
 print(f"  协议  {str(field(inbound, 'protocol')).upper()}")
 print(f"  监听  {field(inbound, 'listen')}:{field(inbound, 'port')}")
@@ -1108,12 +1136,17 @@ render_link() {
 
 select_entry() {
     local number
+    if ! has_nodes; then
+        show_nodes
+        return 1
+    fi
     show_nodes || return 1
     echo
     prompt_read number -p "${1:-节点编号（0 返回）}: " || return 1
     [[ -n "$number" && "$number" != 0 ]] || return 1
     if [[ ! "$number" =~ ^[1-9][0-9]*$ ]]; then
         echo "编号无效。" >&2
+        pause_return
         return 1
     fi
     SELECTED_ENTRY=$(python3 - "$CONFIG_FILE" "$number" <<'PYEOF'
@@ -1125,7 +1158,10 @@ if index >= len(inbounds):
     raise SystemExit("入站编号无效。")
 print(inbounds[index]["tag"])
 PYEOF
-) || return 1
+) || {
+        pause_return
+        return 1
+    }
 }
 
 inbound_protocol() {
@@ -1137,7 +1173,7 @@ PYEOF
 }
 
 select_outbound() {
-    local number row label index=0 choices
+    local number row label index=0 choices entry_tag outbound_tag current
     local -a items=()
     choices=$(python3 - "$CONFIG_FILE" "${SELECTED_ENTRY:-}" "${1:-}" <<'PYEOF'
 import json, sys
@@ -1166,32 +1202,39 @@ for inbound in config["inbounds"]:
         if servers and servers[0].get("address") and servers[0].get("port"):
             server = servers[0]
             target = f"{server['address']}:{server['port']}"
-        current = " [当前出口]" if out["tag"] == rule["outboundTag"] else ""
+        is_current = out["tag"] == rule["outboundTag"]
+        current = " [当前出口]" if is_current else ""
         label = f"{inbound.get('_remark', tag)} :{inbound['port']} → {protocol.upper()} {target}{current}"
-        print("\x1f".join([tag, out["tag"], label]))
+        print("\x1f".join([tag, out["tag"], label, "current" if is_current else ""]))
 PYEOF
 ) || return 1
     if [[ -z "$choices" ]]; then
-        echo "没有可选出站；删除整条节点请选择主菜单 4。"
+        if [[ "${1:-}" == delete ]]; then
+            echo "没有可选出站；删除整条节点请选择主菜单 4。"
+        else
+            echo "该节点没有可选出站。"
+        fi
         pause_return
         return 1
     fi
     while IFS= read -r row; do
         items+=("$row")
-        label="${row#*$'\x1f'}"
-        printf '%s) %s\n' "$((++index))" "${label#*$'\x1f'}"
+        IFS=$'\x1f' read -r entry_tag outbound_tag label current <<< "$row"
+        printf '%s) %s\n' "$((++index))" "$label"
     done <<< "$choices"
     prompt_read number -p "出站编号（0 返回）: " || return 1
     [[ -n "$number" && "$number" != 0 ]] || return 1
     if [[ ! "$number" =~ ^[1-9][0-9]*$ ]]; then
         echo "编号无效。" >&2
+        pause_return
         return 1
     fi
     if (( ${#number} > 9 || number > ${#items[@]} )); then
         echo "出站编号无效。" >&2
+        pause_return
         return 1
     fi
-    IFS=$'\x1f' read -r SELECTED_ENTRY SELECTED_OUTBOUND label <<< "${items[number-1]}"
+    IFS=$'\x1f' read -r SELECTED_ENTRY SELECTED_OUTBOUND label SELECTED_OUTBOUND_CURRENT <<< "${items[number-1]}"
 }
 
 apply_change() {
@@ -1246,8 +1289,9 @@ PYEOF
         setup_firewall || return 1
         print_result || return 1
     fi
-    if [[ "$action" == delete-inbound && -f "$INFO_FILE" ]]; then
-        python3 - "$CONFIG_FILE" "$INFO_FILE" <<'PYEOF' || return 1
+    if [[ "$action" == delete-inbound ]]; then
+        if [[ -f "$INFO_FILE" ]]; then
+            python3 - "$CONFIG_FILE" "$INFO_FILE" <<'PYEOF' || return 1
 import json, sys
 from urllib.parse import urlsplit
 config = json.load(open(sys.argv[1]))
@@ -1257,7 +1301,11 @@ with open(sys.argv[2]) as file:
 with open(sys.argv[2], "w") as file:
     file.writelines(links)
 PYEOF
-        echo "节点及其专用出站已删除，节点链接已更新。"
+            echo "节点及其专用出站已删除，节点链接已更新。"
+        else
+            echo "节点及其专用出站已删除。"
+        fi
+        return 0
     fi
     echo "配置已更新。"
 }
@@ -1276,16 +1324,7 @@ deploy_inbound() {
     install_xray || return 1
     if [[ "$protocol" == vless ]]; then
         echo "正在生成 VLESS UUID 和 REALITY 密钥..."
-        generate_keys || return 1
-        if [[ -z "$REALITY_SERVER_NAME" ]]; then
-            REALITY_SERVER_NAME="${REALITY_HOSTS[RANDOM % ${#REALITY_HOSTS[@]}]}"
-        elif ! validate_sni "$REALITY_SERVER_NAME"; then
-            echo "REALITY_SERVER_NAME 不是合法域名，或属于过于大众化的站点：${REALITY_SERVER_NAME}" >&2
-            echo "请换成具体站点的域名，例如 www.bosch.com。" >&2
-            return 1
-        fi
-        REALITY_DEST="${REALITY_DEST:-${REALITY_SERVER_NAME}:443}"
-        echo "REALITY 回落目标: ${REALITY_SERVER_NAME}"
+        generate_vless_identity || return 1
     fi
     (umask 022; install -d -m 755 "$(dirname "$CONFIG_FILE")") || return 1
     if [[ -z "$START_PORT" ]]; then
@@ -1309,13 +1348,18 @@ add_node_menu() {
             0) return 0 ;;
             1) protocol=vless ;;
             2) protocol=socks ;;
-            *) echo "选项无效。" >&2; continue ;;
+            *)
+                echo "选项无效。" >&2
+                pause_return
+                continue
+                ;;
         esac
         if deploy_inbound "$protocol"; then
             pause_return
             return 0
         fi
         echo "部署失败。请根据以上错误修正后重试，或选择 0 返回。" >&2
+        pause_return
     done
 }
 
@@ -1339,6 +1383,7 @@ manage_node_menu() {
         echo
         prompt_read choice -p "选择: " || return 0
         SELECTED_OUTBOUND=""
+        SELECTED_OUTBOUND_CURRENT=""
         case "$choice" in
             0) return 0 ;;
             1)
@@ -1348,12 +1393,23 @@ manage_node_menu() {
             2|3)
                 select_outbound || continue
                 if [[ "$choice" == 2 ]]; then
+                    if [[ "$SELECTED_OUTBOUND_CURRENT" == current ]]; then
+                        echo "该出站已是当前出口，无需切换。"
+                        pause_return
+                        continue
+                    fi
                     action=switch-outbound
                 else
                     prompt_read raw -s -p "新的 SOCKS5 / VLESS 链接: " || continue
                     echo
+                    if [[ -z "$raw" ]]; then
+                        echo "未输入链接，已取消编辑。"
+                        pause_return
+                        continue
+                    fi
                     if ! parse_outbound_raw "$raw"; then
                         echo "格式错误: $PARSE_ERROR" >&2
+                        pause_return
                         continue
                     fi
                     NODES=("$PARSED_NODE")
@@ -1365,23 +1421,36 @@ manage_node_menu() {
                 prompt_read EDIT_NAME -p "新名称（回车保留）: " || continue
                 prompt_read EDIT_PORT -p "新端口（回车保留）: " || continue
                 prompt_read EDIT_LISTEN -p "监听地址（回车保留，0.0.0.0 / :: / IP）: " || continue
-                prompt_read protocol_choice -p "协议（0 保留，1 VLESS，2 SOCKS5）: " || continue
+                prompt_read protocol_choice -p "协议（回车保留，1 VLESS，2 SOCKS5）: " || continue
                 case "$protocol_choice" in
+                    0|"") EDIT_PROTOCOL="" ;;
                     1) EDIT_PROTOCOL=vless ;;
                     2) EDIT_PROTOCOL=socks ;;
-                    *) EDIT_PROTOCOL="" ;;
+                    *)
+                        echo "协议选项无效。" >&2
+                        pause_return
+                        continue
+                        ;;
                 esac
+                if [[ -z "$EDIT_NAME" && -z "$EDIT_PORT" && -z "$EDIT_LISTEN" ]] &&
+                    [[ -z "$EDIT_PROTOCOL" || "$EDIT_PROTOCOL" == "$current_protocol" ]]; then
+                    echo "未做任何修改。"
+                    pause_return
+                    continue
+                fi
                 if [[ "$EDIT_PROTOCOL" == vless && "$current_protocol" != vless ]]; then
                     echo "正在生成新的 UUID 和 REALITY 密钥，切换协议后旧链接失效..."
-                    generate_keys || continue
-                    if [[ -z "$REALITY_SERVER_NAME" ]]; then
-                        REALITY_SERVER_NAME="${REALITY_HOSTS[RANDOM % ${#REALITY_HOSTS[@]}]}"
-                    fi
-                    REALITY_DEST="${REALITY_DEST:-${REALITY_SERVER_NAME}:443}"
+                    generate_vless_identity || {
+                        pause_return
+                        continue
+                    }
                 elif [[ "$EDIT_PROTOCOL" == socks && "$current_protocol" != socks ]]; then
                     echo "切换协议会重新生成账号密码，旧链接失效。"
                 fi
-                VPS_IP=$(get_ip) || continue
+                VPS_IP=$(get_ip) || {
+                    pause_return
+                    continue
+                }
                 action=edit-inbound
                 ;;
             5)
@@ -1389,7 +1458,11 @@ manage_node_menu() {
                 [[ -n "$EDIT_NAME" ]] || continue
                 action=rename-inbound
                 ;;
-            *) echo "选项无效。" >&2; continue ;;
+            *)
+                echo "选项无效。" >&2
+                pause_return
+                continue
+                ;;
         esac
         if ! apply_change "$action" "$SELECTED_ENTRY" "$SELECTED_OUTBOUND"; then
             echo "操作失败。" >&2
@@ -1450,21 +1523,24 @@ manage_menu() {
         case "$choice" in
             0) return 0 ;;
             2) add_node_menu; continue ;;
-            3) manage_node_menu; continue ;;
-            1|4|5|6|7)
-                if [[ ! -f "$CONFIG_FILE" ]]; then
+            1|3|4|5|6|7)
+                if ! has_nodes; then
                     echo "暂无节点，请选择 2 添加节点。" >&2
                     pause_return
                     continue
                 fi
                 ;;
-            *) echo "选项无效。" >&2; continue ;;
+            *)
+                echo "选项无效。" >&2
+                pause_return
+                continue
+                ;;
         esac
         case "$choice" in
             1) browse_menu; continue ;;
-            3) manage_node_menu ;;
+            3) manage_node_menu; continue ;;
             4|5)
-                SELECTED_ENTRY="" SELECTED_OUTBOUND=""
+                SELECTED_ENTRY="" SELECTED_OUTBOUND="" SELECTED_OUTBOUND_CURRENT=""
                 if [[ "$choice" == 4 ]]; then
                     echo "选择要删除的节点，将一并删除它的专用出站。"
                     select_entry "删除节点编号（0 返回）" || continue
@@ -1480,10 +1556,7 @@ manage_menu() {
                     echo "删除失败，请根据以上错误重试。" >&2
                 fi
                 ;;
-            6)
-                browse_menu "节点编号查看链接与详情（0 返回）"
-                continue
-                ;;
+            6) browse_menu "节点编号查看链接与详情（0 返回）"; continue ;;
             7) check_udp_menu ;;
         esac
         pause_return
