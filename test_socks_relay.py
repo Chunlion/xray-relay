@@ -58,19 +58,38 @@ with tempfile.TemporaryDirectory(prefix="xray-socks-test-") as directory:
         upstream_account = {"user": "test-upstream", "pass": "test-upstream-password"}
         inbound.update(listen="127.0.0.1", port=relay_port)
         inbound["settings"]["ip"] = "127.0.0.1"
-        server = outbound["settings"]["vnext" if outbound["protocol"] == "vless" else "servers"][0]
+        settings = outbound["settings"]
+        server = (settings.get("vnext" if outbound["protocol"] == "vless" else "servers") or [settings])[0]
         server.update(address="127.0.0.1", port=upstream_port)
         if outbound["protocol"] == "socks":
-            server["users"] = [upstream_account]
+            if "servers" in settings:
+                server["users"] = [upstream_account]
+            else:
+                server.update(upstream_account)
         relay = {"log": {"loglevel": "none"}, "inbounds": [inbound], "outbounds": [outbound],
                  "routing": {"rules": [rule]}}
         upstream = {"log": {"loglevel": "none"}, "inbounds": [{
             "listen": "127.0.0.1", "port": upstream_port, "protocol": "socks",
             "settings": {"auth": "password", "accounts": [upstream_account], "udp": True,
                          "ip": "127.0.0.1"}}], "outbounds": [{"protocol": "freedom"}]}
+        tcp_echo = socket.socket()
+        sockets.append(tcp_echo)
+        tcp_echo.bind(("127.0.0.1", 0))
+        tcp_echo.listen()
+        tcp_echo.settimeout(4)
+
+        udp_echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sockets.append(udp_echo)
+        udp_echo.bind(("127.0.0.1", 0))
+        udp_echo.settimeout(4)
+
         if outbound["protocol"] == "vless":
             upstream["inbounds"][0].update(protocol="vless", settings={
-                "clients": [{"id": server["users"][0]["id"]}], "decryption": "none"})
+                "clients": [{"id": (server.get("users") or [server])[0]["id"]}], "decryption": "none"})
+            # 新核心默认保护私网地址。夹具只允许本机这两个回显端口，不改生产策略。
+            upstream["outbounds"][0]["settings"] = {"firewall": [
+                {"action": "allow", "network": protocol, "ip": ["127.0.0.1/32"],
+                 "port": sock.getsockname()[1]} for protocol, sock in (("tcp", tcp_echo), ("udp", udp_echo))]}
         for pair in reservations:
             for sock in pair:
                 sock.close()
@@ -95,12 +114,6 @@ with tempfile.TemporaryDirectory(prefix="xray-socks-test-") as directory:
         with authenticate(relay_port, account, reject=True):
             pass
 
-        tcp_echo = socket.socket()
-        sockets.append(tcp_echo)
-        tcp_echo.bind(("127.0.0.1", 0))
-        tcp_echo.listen()
-        tcp_echo.settimeout(4)
-
         def echo_tcp():
             with tcp_echo.accept()[0] as connection:
                 connection.settimeout(3)
@@ -113,11 +126,6 @@ with tempfile.TemporaryDirectory(prefix="xray-socks-test-") as directory:
             client.sendall(b"tcp-relay")
             assert receive(client, 9) == b"tcp-relay", "TCP 两跳转发失败"
         thread.join(timeout=4)
-
-        udp_echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sockets.append(udp_echo)
-        udp_echo.bind(("127.0.0.1", 0))
-        udp_echo.settimeout(4)
 
         def echo_udp():
             data, peer = udp_echo.recvfrom(2048)

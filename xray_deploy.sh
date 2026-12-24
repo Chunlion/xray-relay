@@ -22,6 +22,8 @@ SNI_BLOCKED=(google.com youtube.com facebook.com amazon.com wikipedia.org twitte
 CLIENT_FP="${CLIENT_FP:-chrome}"
 START_PORT="${START_PORT:-}"
 XRAY_BIN=""
+CORE_DIR=/usr/local/lib/xray-relay
+XRAY_VERSION="${XRAY_VERSION:-latest}"
 CONFIG_BACKUP=""
 NEW_CONFIG=""
 NODES=()
@@ -264,52 +266,189 @@ preflight_check() {
     fi
 }
 
+core_version() {
+    local output
+    output=$("$1" version 2>/dev/null) || return 1
+    [[ "$output" =~ ^Xray[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+)[[:space:]] ]] || return 1
+    printf 'v%s\n' "${BASH_REMATCH[1]}"
+}
+
+# 只转换本项目生成的一对一出站，绝不截断其他客户端的多服务器/多用户配置。
+flatten_outbounds() {
+    python3 - "$1" "$2" <<'PYFLAT'
+import json, sys
+config = json.load(open(sys.argv[1]))
+for node in config.get("outbounds", []):
+    key = {"socks": "servers", "vless": "vnext"}.get(node.get("protocol"))
+    settings = node.get("settings", {})
+    if not key or key not in settings:
+        continue
+    servers = settings[key]
+    if set(settings) != {key} or not isinstance(servers, list) or len(servers) != 1:
+        sys.exit("非标准或多服务器出站，未迁移。")
+    server = servers[0].copy()
+    users = server.pop("users", [])
+    if set(server) != {"address", "port"} or not isinstance(users, list) or len(users) > 1:
+        sys.exit("非标准或多用户出站，未迁移。")
+    user = users[0] if users else {}
+    allowed = {"user", "pass"} if key == "servers" else {"id", "flow", "encryption"}
+    if user.keys() - allowed:
+        sys.exit("出站含未识别的用户字段，未迁移。")
+    node["settings"] = {**server, **user}
+with open(sys.argv[2], "w") as f:
+    json.dump(config, f, indent=2)
+PYFLAT
+}
+
+# 传入待提交的私有副本；旧核心已接受时保留原格式，新核心明确拒绝旧格式才转换。
+check_core_config() {
+    local core="$1" file="$2" output status converted
+    if output=$("$core" run -test -config stdin: -format json < "$file" 2>&1); then return 0; else status=$?; fi
+    if [[ "$output" == *'outbound "settings.servers" has been removed'* ||
+          "$output" == *'outbound "settings.vnext" has been removed'* ]]; then
+        converted=$(mktemp "${file}.flat.XXXXXX") || return 1
+        if flatten_outbounds "$file" "$converted" &&
+            output=$("$core" run -test -config stdin: -format json < "$converted" 2>&1); then
+            cat "$converted" > "$file" || { rm -f -- "$converted"; return 1; }
+            rm -f -- "$converted"; return 0
+        fi
+        rm -f -- "$converted"
+    fi
+    show_xray_error "$file" "$output"
+    return "$status"
+}
+
+# 校验/迁移配置后只切换本项目服务，不启动原来停用的服务。
+switch_relay_core() (
+    local target="$1" work cfgwork active=0 migrated=0
+    [[ -f "$SERVICE_FILE" && -f "$CONFIG_FILE" ]] || return 0
+    if XRAY_BIN="$target" service_definition_matches; then return 0; fi
+    work=$(mktemp -d "${SERVICE_FILE}.core.XXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    cfgwork=$(mktemp -d "${CONFIG_FILE}.core.XXXXXX") || return 1
+    trap 'rm -rf -- "$work" "$cfgwork"' EXIT
+    cp -p "$CONFIG_FILE" "$cfgwork/new" || return 1
+    if ! check_core_config "$target" "$cfgwork/new"; then
+        echo "新核心不接受现有配置，服务未改动。" >&2; return 1
+    fi
+    cp -p "$SERVICE_FILE" "$work/old" && cp -p "$SERVICE_FILE" "$work/new" || return 1
+    python3 - "$work/new" "$SERVICE_MANAGER" "$CONFIG_FILE" "$target" <<'PYUNIT' || return 1
+import re, sys
+from pathlib import Path
+path, manager, config, core = sys.argv[1:]
+p = Path(path)
+pattern = (r'^command="[^"\n]+"$' if manager == "openrc" else
+           r'^ExecStart=(?:"[^"\n]+"|[^\s"]+) run -config (?:"' + re.escape(config) + r'"|' + re.escape(config) + r')$')
+replacement = f'command="{core}"' if manager == "openrc" else f'ExecStart="{core}" run -config "{config}"'
+updated, count = re.subn(pattern, lambda _: replacement, p.read_text(), flags=re.M)
+if count != 1:
+    sys.exit("未识别 xray-relay 服务的核心启动行，已保留原服务。")
+p.write_text(updated)
+PYUNIT
+    if service_control is-active; then active=1; fi
+    if ! cmp -s "$CONFIG_FILE" "$cfgwork/new"; then
+        cp -p "$CONFIG_FILE" "$cfgwork/old" && mv -f "$cfgwork/new" "$CONFIG_FILE" || return 1
+        migrated=1
+    fi
+    if ! mv -f "$work/new" "$SERVICE_FILE"; then
+        (( ! migrated )) || mv -f "$cfgwork/old" "$CONFIG_FILE"
+        return 1
+    fi
+    reload_relay() { [[ "$SERVICE_MANAGER" != systemd ]] || systemctl daemon-reload; }
+    restart_relay() { service_control restart && sleep 2 && service_control is-active; }
+    if reload_relay && { (( ! active )) || restart_relay; }; then return 0; fi
+    echo "新核心切换失败，正在恢复旧服务。" >&2
+    { (( ! migrated )) || mv -f "$cfgwork/old" "$CONFIG_FILE"; } &&
+        mv -f "$work/old" "$SERVICE_FILE" && reload_relay && { (( ! active )) || restart_relay; } ||
+        echo "旧服务未能恢复，请检查 xray-relay 日志。" >&2
+    return 1
+)
+
+fetch_core() (
+    local tag="$1" arch="$2" digest="$3" work
+    install -d -m 755 "$CORE_DIR" "$CORE_DIR/$tag" || return 1
+    work=$(mktemp -d "$CORE_DIR/$tag/.download.XXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    curl -fsSL --retry 2 --connect-timeout 10 --max-time 120 \
+        "https://github.com/XTLS/Xray-core/releases/download/$tag/Xray-linux-$arch.zip" -o "$work/xray.zip" || return 1
+    if [[ -n "$digest" ]]; then
+        printf '%s  %s\n' "${digest#sha256:}" "$work/xray.zip" | sha256sum -c - >/dev/null || return 1
+    fi
+    unzip -q "$work/xray.zip" xray -d "$work" && chmod 755 "$work/xray" || return 1
+    [[ $(core_version "$work/xray") == "$tag" ]] || { echo "下载的核心版本不符。" >&2; return 1; }
+    mv -f "$work/xray" "$CORE_DIR/$tag/xray"
+)
+
 install_xray() {
-    local candidate service_start service_bin="" relay_bin="" arch work
-    if [[ "$SERVICE_MANAGER" == openrc ]]; then
-        if [[ -f "$SERVICE_FILE" ]]; then
-            relay_bin=$(sed -n 's/^command="\([^"]*\)"$/\1/p' "$SERVICE_FILE")
+    local mode="${1:-}" selected="" tag="$XRAY_VERSION" arch metadata digest="" existing=""
+    if [[ "$tag" != latest && ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "XRAY_VERSION 必须是 latest 或官方标签（如 v26.12.22）。" >&2; return 1
+    fi
+    # 日常管理复用本次选定或服务已使用的专用核心，不依赖网络。
+    if [[ "$mode" != refresh ]]; then
+        if [[ -n "$XRAY_BIN" ]]; then
+            existing="$XRAY_BIN"
+        elif [[ -f "$SERVICE_FILE" ]]; then
+            if [[ "$SERVICE_MANAGER" == openrc ]]; then
+                existing=$(sed -n 's/^command="\([^"]*\)"$/\1/p' "$SERVICE_FILE")
+            else
+                existing=$(sed -n 's/^ExecStart="\([^"]*\)" run -config .*/\1/p' "$SERVICE_FILE")
+            fi
         fi
-    else
-        service_start=$(systemctl show -p ExecStart --value xray-relay 2>/dev/null || true)
-        if [[ "$service_start" =~ path=([^[:space:]\;]+) ]]; then
-            relay_bin="${BASH_REMATCH[1]}"
+        if [[ -z "$existing" && ! -f "$SERVICE_FILE" && -r "$CORE_DIR/selected" ]]; then
+            local saved
+            IFS= read -r saved < "$CORE_DIR/selected" || return 1
+            if [[ "$saved" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then existing="$CORE_DIR/$saved/xray"; fi
         fi
-        service_start=$(systemctl show -p ExecStart --value xray 2>/dev/null || true)
-        if [[ "$service_start" =~ path=([^[:space:]\;]+) ]]; then
-            service_bin="${BASH_REMATCH[1]}"
+        local subpath="${existing#"$CORE_DIR"/}"
+        if [[ "$existing" != "$subpath" && "$subpath" =~ ^v[0-9]+\.[0-9]+\.[0-9]+/xray$ && -x "$existing" ]]; then
+            selected=$(core_version "$existing") || selected=""
+            if [[ -n "$selected" && "$existing" == "$CORE_DIR/$selected/xray" && ( "$tag" == latest || "$tag" == "$selected" ) ]]; then
+                XRAY_BIN="$existing"; return 0
+            fi
         fi
     fi
-    for candidate in "$relay_bin" /etc/xray/bin/xray /usr/local/bin/xray "$service_bin" /usr/bin/xray /usr/local/lib/xray-relay/xray; do
-        if [[ -x "$candidate" ]] && "$candidate" version 2>/dev/null | grep -q '^Xray '; then
-            XRAY_BIN="$candidate"
-            echo "复用 Xray 核心: $XRAY_BIN"
-            return 0
-        fi
-    done
     case $(uname -m) in
         x86_64|amd64) arch=64 ;;
         aarch64|arm64) arch=arm64-v8a ;;
         *) echo "自动安装仅支持 x86_64 和 ARM64。" >&2; return 1 ;;
     esac
-    echo "未检测到可复用的 Xray，正在下载核心（${arch}）..."
-    work=$(mktemp -d) || return 1
-    if ! curl -fSL --connect-timeout 10 --max-time 120 \
-        "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-${arch}.zip" -o "$work/xray.zip" \
-        || ! unzip -q "$work/xray.zip" xray -d "$work"; then
-        rm -rf -- "$work"
-        echo "下载 Xray 核心失败。" >&2
-        return 1
+    # 固定版本且已安装时也可离线使用。
+    if [[ "$tag" == latest || $(core_version "$CORE_DIR/$tag/xray") != "$tag" ]]; then
+        local endpoint=latest
+        [[ "$tag" == latest ]] || endpoint="tags/$tag"
+        metadata=$(curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 \
+            "https://api.github.com/repos/XTLS/Xray-core/releases/$endpoint") || {
+            echo "无法查询 Xray 官方发行版，原核心未改动。" >&2; return 1; }
+        metadata=$(python3 -c '
+import json, re, sys
+r = json.load(sys.stdin)
+tag = r.get("tag_name", "")
+if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or r.get("draft") or (sys.argv[1] == "latest" and r.get("prerelease")) or sys.argv[1] not in ("latest", tag):
+    sys.exit("无效的 Xray 发行版本。")
+asset = next((a for a in r.get("assets", []) if a.get("name") == sys.argv[2]), None)
+if not asset: sys.exit("发行版没有当前架构的核心包。")
+digest = asset.get("digest") or ""
+if digest and not re.fullmatch(r"sha256:[0-9a-f]{64}", digest): sys.exit("发行包摘要无效。")
+print(tag, digest)' "$tag" "Xray-linux-$arch.zip" <<< "$metadata") || return 1
+        read -r tag digest <<< "$metadata"
     fi
-    if ! (umask 022; install -d -m 755 /usr/local/lib/xray-relay \
-        && install -m 755 "$work/xray" /usr/local/lib/xray-relay/xray); then
-        rm -rf -- "$work"
-        echo "无法安装 Xray 核心，请检查目录权限和磁盘空间。" >&2
-        return 1
+    local target="$CORE_DIR/$tag/xray"
+    if [[ $(core_version "$target") != "$tag" ]]; then
+        echo "正在下载 Xray $tag（$arch）..."
+        fetch_core "$tag" "$arch" "$digest" || { echo "Xray 核心安装失败，原服务未改动。" >&2; return 1; }
     fi
-    rm -rf -- "$work"
-    XRAY_BIN=/usr/local/lib/xray-relay/xray
-    echo "Xray 核心已安装: $XRAY_BIN"
+    switch_relay_core "$target" || return 1
+    # 无人值守安装尚未有服务定义，保留这次选择供首次添加节点离线使用。
+    if [[ ! -f "$SERVICE_FILE" ]]; then
+        local marker
+        marker=$(mktemp "$CORE_DIR/.selected.XXXXXX") || return 1
+        if ! { printf '%s\n' "$tag" > "$marker" && mv -f "$marker" "$CORE_DIR/selected"; }; then
+            rm -f -- "$marker"; return 1
+        fi
+    fi
+    XRAY_BIN="$target"
+    echo "Xray 核心：$tag（$XRAY_BIN）"
 }
 
 get_ip() {
@@ -341,9 +480,10 @@ node = json.loads(os.environ["NODE_JSON"])
 if node.get("protocol") != "socks":
     print("SKIP")
     sys.exit(0)
-server = node["settings"]["servers"][0]
+settings = node["settings"]
+server = (settings.get("servers") or [settings])[0]
 host, port = server["address"], int(server["port"])
-account = (server.get("users") or [{}])[0]
+account = (server.get("users") or [server])[0]
 user, password = account.get("user", ""), account.get("pass", "")
 
 def out(message):
@@ -818,16 +958,15 @@ PYEOF
 }
 
 validate_and_install_config() {
-    local new_config="$1" output status
+    local new_config="$1" status
     CONFIG_BACKUP=""
     echo "正在校验 Xray 配置..."
-    if output=$("$XRAY_BIN" run -test -config "$new_config" -format json 2>&1); then
+    if check_core_config "$XRAY_BIN" "$new_config"; then
         echo "配置校验通过。"
     else
         status=$?
         echo "Xray 配置校验失败（退出码 ${status}），原配置未修改。" >&2
         echo "核心: $XRAY_BIN" >&2
-        show_xray_error "$new_config" "$output"
         return 1
     fi
     apply_config_permissions "$new_config" || return 1
@@ -1114,7 +1253,7 @@ elif inbound.get("protocol") == "socks":
 print(f"  出站  {len(members)} 个")
 for number, outbound in enumerate(members, 1):
     protocol = outbound["protocol"]
-    servers = (outbound.get("settings") or {}).get("vnext" if protocol == "vless" else "servers") or []
+    servers = (outbound.get("settings") or {}).get("vnext" if protocol == "vless" else "servers") or [outbound.get("settings") or {}]
     target = outbound["tag"]
     if servers and servers[0].get("address") and servers[0].get("port"):
         server = servers[0]
@@ -1208,7 +1347,7 @@ for inbound in config["inbounds"]:
         continue
     for out in members:
         protocol = out["protocol"]
-        servers = (out.get("settings") or {}).get("vnext" if protocol == "vless" else "servers") or []
+        servers = (out.get("settings") or {}).get("vnext" if protocol == "vless" else "servers") or [out.get("settings") or {}]
         target = out["tag"]
         if servers and servers[0].get("address") and servers[0].get("port"):
             server = servers[0]
@@ -1519,7 +1658,8 @@ import json, sys
 for out in json.load(open(sys.argv[1]))["outbounds"]:
     if out.get("protocol") != "socks":
         continue
-    server = out["settings"]["servers"][0]
+    settings = out["settings"]
+    server = (settings.get("servers") or [settings])[0]
     print("%s\t%s\t%s" % (server["address"], server["port"], json.dumps(out, ensure_ascii=False)))
 PYEOF
 )
@@ -1586,8 +1726,11 @@ manage_menu() {
 main() {
     preflight_check
     trap '[[ -z "$NEW_CONFIG" ]] || rm -f -- "$NEW_CONFIG"' EXIT
-    if has_nodes; then
-        install_xray
+    if [[ "${1:-}" == --update-core ]]; then
+        install_xray refresh || return 1
+        [[ "${2:-}" == --menu ]] || return 0
+    elif has_nodes; then
+        install_xray || return 1
     fi
     manage_menu
 }
