@@ -32,6 +32,8 @@ vless://UUID@host:443?encryption=none&security=tls&type=tcp&sni=example.com
 
 Wi-Fi Calling 走 IPsec，依赖 UDP 500（IKE）和 UDP 4500（NAT-T）完整透传。SOCKS5 只能承载 UDP 数据报，设备发出的原生 ESP（协议 50）无法通过，必须由设备自身启用 NAT-T。
 
+生成的 VLESS + REALITY 分享链接默认包含 `support-x25519mlkem768=true`；SOCKS5 链接不加。它对应 [Mihomo 的 REALITY 选项](https://wiki.metacubex.one/config/proxies/tls/#reality-opts)，不是 Xray 启动参数。Mihomo 上游不承诺与 Xray v26.7.11 及后续版本兼容。
+
 VLESS 出站支持 TCP/RAW、WS、gRPC、HTTPUpgrade 和基础 XHTTP，安全类型支持 none、TLS、REALITY，可导入本脚本生成的 VLESS 链接。目前仅支持 `encryption=none`，不支持 TCP HTTP 伪装及 XHTTP `extra` 等扩展参数；无法解析的参数会提示错误。传输方式也需要已有 Xray 核心支持。
 
 脚本自动生成 VLESS 的 UUID / REALITY 密钥，或 SOCKS5 的登录账号和密码。新建节点默认从 `10000–65535` 随机选择空闲端口：VLESS 只避开已监听的 TCP 端口，SOCKS5 还避开已监听的 UDP 端口。已有节点端口保持不变。
@@ -50,9 +52,11 @@ START_PORT=30000 REALITY_SERVER_NAME=www.bosch.com xrelay
 
 ## 与已有 Xray 共存
 
-优先复用已部署的 `xray-relay` 所用核心，再检测 233boy 的 `/etc/xray/bin/xray`、官方安装的 `/usr/local/bin/xray`、`xray.service` 使用的核心及 Alpine 的 `/usr/bin/xray`。未找到时，仅下载 Xray 核心至 `/usr/local/lib/xray-relay/xray`，自动下载支持 x86_64 / ARM64。更换核心路径后会同步更新中转服务。
+安装、更新或首次添加节点时，默认从 [XTLS/Xray-core 最新正式发行版](https://github.com/XTLS/Xray-core/releases/latest) 选择 Linux x86_64 / ARM64 核心，保存到 `/usr/local/lib/xray-relay/<版本>/xray`。不覆盖或重启系统、233boy 或其他服务的 Xray。正常打开菜单复用 xray-relay 已选的专用核心，不后台检查更新。
 
-使用独立的 `xray-relay` 服务和 `/usr/local/etc/xray-relay/config.json`，不修改或重启已有 Xray 服务，不占用已监听的端口。systemd 服务文件为 `/etc/systemd/system/xray-relay.service`，Alpine OpenRC 为 `/etc/init.d/xray-relay`，均设置开机启动。原脚本更新或卸载共享核心后，中转服务也需要该核心继续存在。
+手动检查并切换到最新正式版用 `xrelay --update-core`。要固定到指定版本，执行 `XRAY_VERSION=v26.12.22 xrelay --update-core`。再次显式更新而不指定版本时恢复选择最新版。当前版本已下载时不重复下载。
+
+旧版共享核心在更新时迁移：先用新核心校验现有配置。如果新版拒绝旧出站格式，脚本只把单服务器、单用户的 SOCKS5 / VLESS 出站改为新版扁平格式，保留原凭据、节点及路由；遇到不能无损转换的配置则停止。随后切换 xray-relay 的核心路径。运行中的中转服务会重启一次，已停止的不启动；校验失败保留旧服务，启动失败尝试恢复旧核心及原配置。独立配置位于 `/usr/local/etc/xray-relay/config.json`；systemd 服务文件为 `/etc/systemd/system/xray-relay.service`，Alpine OpenRC 为 `/etc/init.d/xray-relay`。
 
 首次运行和再次执行 `xrelay` 使用同一个主菜单。选择 `3) 管理节点` 后选一次节点，即可连续添加、切换、编辑它的出站，或编辑入站本身：名称、端口、监听地址（`0.0.0.0`、`::` 或指定 IP）和协议（VLESS 与 SOCKS5 互转）。切换入站协议会重新生成 UUID / REALITY 密钥或 SOCKS5 账号，旧链接立即失效，需要重新导入。编辑出站时同样可在 SOCKS5 与 VLESS 之间更换协议。
 

@@ -24,17 +24,15 @@ case "$1" in
         fi
         ;;
     run)
-        if grep -q '"reject":true' "$4"; then
+        body=$(cat)
+        if grep -q '"reject":true' <<< "$body"; then
             echo 'mock configuration rejected: diagnostic-user diagnostic-password diagnostic-id diagnostic-private' >&2
             exit 1
         fi
         if [[ -n "$XRAY_TEST_BIN" ]]; then
-            if ! "$XRAY_TEST_BIN" "$@" > "${4}.check.log" 2>&1; then
-                cat "${4}.check.log" >&3
-                exit 1
-            fi
+            "$XRAY_TEST_BIN" "$@" <<< "$body"
         else
-            python3 -m json.tool "$4" >/dev/null
+            python3 -m json.tool <<< "$body" >/dev/null
         fi
         ;;
     *) exit 1 ;;
@@ -63,36 +61,9 @@ systemctl() {
     fi
     [[ ! -e "$TMP_DIR/unexpected-chmod" ]]
 )
-# 核心安装失败不得继续设置 XRAY_BIN 或打印成功。
-(
-    systemctl() { return 1; }
-    # 屏蔽宿主已有核心，使测试只进入安装分支。
-    grep() { return 1; }
-    curl() { :; }
-    unzip() { :; }
-    install() { return 1; }
-    export TMPDIR="$TMP_DIR"
-    XRAY_BIN=""
-    if install_xray > "$TMP_DIR/install-failed.out" 2>&1; then
-        echo '核心安装失败不得报告成功' >&2; exit 1
-    fi
-    [[ -z "$XRAY_BIN" ]]
-)
+# 发行版选择、下载失败与服务迁移由 test_core.sh 独立覆盖。
 MODE=success RESTARTS=0
-curl() { echo '不应重复下载核心' >&2; return 1; }
-install_xray > "$TMP_DIR/detection.out"
-[[ -x "$XRAY_BIN" ]]
-(
-    systemctl() {
-        if [[ "${*: -1}" == xray-relay ]]; then
-            printf '{ path=%s ; }\n' "$TMP_DIR/xray"
-        else
-            printf '{ path=%s ; }\n' "$TMP_DIR/unused-xray"
-        fi
-    }
-    install_xray > "$TMP_DIR/relay-detection.out"
-    [[ "$XRAY_BIN" == "$TMP_DIR/xray" ]]
-)
+curl() { echo '不应请求外网' >&2; return 1; }
 XRAY_BIN="$TMP_DIR/xray"
 generate_keys
 [[ -n "$PRIVATE_KEY" && -n "$PUBLIC_KEY" && "$PUBLIC_KEY" != ignored ]]
@@ -144,7 +115,7 @@ PYEOF
 cp "$TMP_DIR/new.json" "$CONFIG_FILE"
 cp "$CONFIG_FILE" "$TMP_DIR/original.json"
 printf '%s\n' '{"reject":true,"user":"diagnostic-user","pass":"diagnostic-password","id":"diagnostic-id","privateKey":"diagnostic-private"}' > "$TMP_DIR/bad.json"
-if validate_and_install_config "$TMP_DIR/bad.json" > "$TMP_DIR/error.out" 2>&1; then
+if validate_config "$TMP_DIR/bad.json" > "$TMP_DIR/error.out" 2>&1; then
     echo '校验失败应返回非零' >&2; exit 1
 fi
 grep -q 'mock configuration rejected' "$TMP_DIR/error.out"
@@ -153,7 +124,8 @@ if grep -Eq 'diagnostic-(user|password|id|private)' "$TMP_DIR/error.out"; then
     echo '错误提示不得包含账号、密码、UUID 或私钥' >&2; exit 1
 fi
 cmp "$CONFIG_FILE" "$TMP_DIR/original.json"
-validate_and_install_config "$TMP_DIR/new.json"
+validate_config "$TMP_DIR/new.json"
+install_validated_config "$TMP_DIR/new.json"
 [[ -f "$CONFIG_BACKUP" && $(stat -c %a "$CONFIG_BACKUP") == 600 ]]
 [[ $(stat -c %a "$CONFIG_FILE") == 640 ]]
 start_service
@@ -306,7 +278,8 @@ current, original = (json.load(open(path)) for path in sys.argv[1:])
 assert current["inbounds"] == original["inbounds"]
 assert current["routing"]["rules"][0]["outboundTag"] == "socks5-vless-in-1-2"
 assert current["routing"]["rules"][1] == original["routing"]["rules"][1]
-assert next(out for out in current["outbounds"] if out["tag"] == "socks5-vless-in-1-4")["settings"]["servers"][0] == {
+settings = next(out for out in current["outbounds"] if out["tag"] == "socks5-vless-in-1-4")["settings"]
+assert (settings.get("servers") or [settings])[0] == {
     "address": "edited.example", "port": 1084}
 assert not any(out["tag"] == "socks5-vless-in-1-3" for out in current["outbounds"])
 assert next(out for out in current["outbounds"] if out["tag"] == "socks5-vless-in-2-1") == original["outbounds"][-1]
@@ -555,6 +528,16 @@ PYEOF
     if [[ -n "$XRAY_TEST_BIN" ]]; then
         python3 test_socks_relay.py "$XRAY_TEST_BIN" "$CONFIG_FILE"
     fi
+    assert_unchanged_outbound() {
+        local before_calls before_backups
+        before_calls=$(wc -l < "$CALLS")
+        before_backups=$(find "$TMP_DIR" -name '*.bak.*' | wc -l)
+        apply_change edit-outbound socks-in-1 socks5-socks-in-1-3 > "$TMP_DIR/noop.out"
+        grep -Fq '配置未变化' "$TMP_DIR/noop.out"
+        [[ $(wc -l < "$CALLS") == "$before_calls" ]]
+        [[ $(find "$TMP_DIR" -name '*.bak.*' | wc -l) == "$before_backups" ]]
+    }
+    assert_unchanged_outbound
     test_reality_key="$PUBLIC_KEY"
     [[ ${#test_reality_key} == 43 ]] || test_reality_key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
     for query in \
@@ -570,6 +553,7 @@ PYEOF
     parse_outbound_raw 'socks5://restored.example:1080'
     NODES=("$PARSED_NODE")
     apply_change edit-outbound socks-in-1 socks5-socks-in-1-3 > "$TMP_DIR/socks-out-restored.out"
+    assert_unchanged_outbound
     python3 - "$CONFIG_FILE" "$TMP_DIR/socks-before.json" <<'PYEOF'
 import json, sys
 current, original = (json.load(open(path)) for path in sys.argv[1:])
@@ -601,6 +585,7 @@ PYEOF
         if [[ "$*" == '-v systemctl' || "$*" == '-v python3' ]]; then return 1; fi
         builtin command "$@"
     }
+    id() { if [[ "$*" == -u ]]; then echo 0; else command id "$@"; fi; }
     preflight_check
     [[ "$SERVICE_MANAGER" == openrc && "$SERVICE_FILE" == /etc/init.d/xray-relay ]]
     grep -Fxq 'apk add --no-cache curl python3 iproute2 unzip ca-certificates' "$CALLS"
@@ -615,8 +600,7 @@ PYEOF
     grep -Fxq 'rc-update add xray-relay default' "$CALLS"
     grep -Fxq 'command_background=true' "$SERVICE_FILE"
     grep -Fxq 'pidfile="/run/xray-relay.pid"' "$SERVICE_FILE"
-    install_xray > "$TMP_DIR/openrc-detection.out"
-    [[ "$XRAY_BIN" == "$TMP_DIR/xray" ]]
+    grep -Fxq 'command="'"$XRAY_BIN"'"' "$SERVICE_FILE"
     CONFIG_BACKUP="$TMP_DIR/openrc-backup.json"
     cp "$CONFIG_FILE" "$CONFIG_BACKUP"
     printf '%s\n' '{"pass":"openrc-test-secret"}' > "$CONFIG_FILE"

@@ -45,9 +45,11 @@ install_relay() {
     echo "已安装管理命令：xrelay"
 
     if [ -t 0 ]; then
-        exec /usr/local/bin/xrelay
+        exec /usr/local/bin/xrelay --update-core --menu
     elif ( : </dev/tty ) 2>/dev/null; then
-        exec /usr/local/bin/xrelay </dev/tty
+        exec /usr/local/bin/xrelay --update-core --menu </dev/tty
+    else
+        exec /usr/local/bin/xrelay --update-core
     fi
 }
 
