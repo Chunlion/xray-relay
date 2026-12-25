@@ -85,6 +85,15 @@ SERVICE_FILE="$dir/no-unit" XRAY_BIN=""
 XRAY_VERSION=v1.2.3 main --update-core >/dev/null
 XRAY_BIN=""; OFFLINE=1 install_xray
 [[ "$XRAY_BIN" == "$old_core" ]]
+# 首次启动失败会留下停用的旧服务文件、删除配置；离线重开须保留刚选的版本。
+(
+    CONFIG_FILE="$dir/missing-config" SERVICE_FILE="$dir/stale-unit" SERVICE_MANAGER=systemd
+    printf 'ExecStart="%s" run -config "%s"\n' "$old_core" "$CONFIG_FILE" > "$SERVICE_FILE"
+    : > "$dir/service.calls"
+    XRAY_VERSION="$fixture_tag" OFFLINE=1 main --update-core >/dev/null
+    XRAY_BIN=""; OFFLINE=1 install_xray
+    [[ "$XRAY_BIN" == "$CORE_DIR/$fixture_tag/xray" && ! -s "$dir/service.calls" ]]
+)
 # 已安装旧版用户：多用户不截断、不改配置；服务启动失败还原原始配置和 unit。
 if [[ -n "${XRAY_TEST_BIN:-}" ]]; then
     fixture_tag=$(core_version "$XRAY_TEST_BIN")

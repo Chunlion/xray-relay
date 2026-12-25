@@ -388,17 +388,16 @@ install_xray() {
     if [[ "$mode" != refresh ]]; then
         if [[ -n "$XRAY_BIN" ]]; then
             existing="$XRAY_BIN"
+        elif [[ ( ! -f "$CONFIG_FILE" || ! -f "$SERVICE_FILE" ) && -r "$CORE_DIR/selected" ]]; then
+            local saved
+            IFS= read -r saved < "$CORE_DIR/selected" || return 1
+            if [[ "$saved" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then existing="$CORE_DIR/$saved/xray"; fi
         elif [[ -f "$SERVICE_FILE" ]]; then
             if [[ "$SERVICE_MANAGER" == openrc ]]; then
                 existing=$(sed -n 's/^command="\([^"]*\)"$/\1/p' "$SERVICE_FILE")
             else
                 existing=$(sed -n 's/^ExecStart="\([^"]*\)" run -config .*/\1/p' "$SERVICE_FILE")
             fi
-        fi
-        if [[ -z "$existing" && ! -f "$SERVICE_FILE" && -r "$CORE_DIR/selected" ]]; then
-            local saved
-            IFS= read -r saved < "$CORE_DIR/selected" || return 1
-            if [[ "$saved" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then existing="$CORE_DIR/$saved/xray"; fi
         fi
         local subpath="${existing#"$CORE_DIR"/}"
         if [[ "$existing" != "$subpath" && "$subpath" =~ ^v[0-9]+\.[0-9]+\.[0-9]+/xray$ && -x "$existing" ]]; then
@@ -439,8 +438,8 @@ print(tag, digest)' "$tag" "Xray-linux-$arch.zip" <<< "$metadata") || return 1
         fetch_core "$tag" "$arch" "$digest" || { echo "Xray 核心安装失败，原服务未改动。" >&2; return 1; }
     fi
     switch_relay_core "$target" || return 1
-    # 无人值守安装尚未有服务定义，保留这次选择供首次添加节点离线使用。
-    if [[ ! -f "$SERVICE_FILE" ]]; then
+    # 未完成部署时保存选择；首次启动失败可能留下停用的旧服务定义。
+    if [[ ! -f "$SERVICE_FILE" || ! -f "$CONFIG_FILE" ]]; then
         local marker
         marker=$(mktemp "$CORE_DIR/.selected.XXXXXX") || return 1
         if ! { printf '%s\n' "$tag" > "$marker" && mv -f "$marker" "$CORE_DIR/selected"; }; then
@@ -957,9 +956,8 @@ print("\n".join(output.splitlines()[-15:])[:12000] or "Xray 未返回错误详�
 PYEOF
 }
 
-validate_and_install_config() {
+validate_config() {
     local new_config="$1" status
-    CONFIG_BACKUP=""
     echo "正在校验 Xray 配置..."
     if check_core_config "$XRAY_BIN" "$new_config"; then
         echo "配置校验通过。"
@@ -969,6 +967,11 @@ validate_and_install_config() {
         echo "核心: $XRAY_BIN" >&2
         return 1
     fi
+}
+
+install_validated_config() {
+    local new_config="$1"
+    CONFIG_BACKUP=""
     apply_config_permissions "$new_config" || return 1
     if [[ -f "$CONFIG_FILE" ]]; then
         CONFIG_BACKUP=$(mktemp "${CONFIG_FILE}.bak.XXXXXX") || return 1
@@ -1389,7 +1392,7 @@ service_definition_matches() {
 apply_change() {
     local action="$1"
     NEW_CONFIG=$(mktemp "${CONFIG_FILE}.new.XXXXXX") || return 1
-    if ! generate_config "$NEW_CONFIG" "$@"; then
+    if ! generate_config "$NEW_CONFIG" "$@" || ! validate_config "$NEW_CONFIG"; then
         rm -f -- "$NEW_CONFIG"
         return 1
     fi
@@ -1399,7 +1402,7 @@ apply_change() {
         echo "配置未变化。"
         return 0
     fi
-    if ! validate_and_install_config "$NEW_CONFIG"; then
+    if ! install_validated_config "$NEW_CONFIG"; then
         rm -f -- "$NEW_CONFIG"
         return 1
     fi

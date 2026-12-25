@@ -115,7 +115,7 @@ PYEOF
 cp "$TMP_DIR/new.json" "$CONFIG_FILE"
 cp "$CONFIG_FILE" "$TMP_DIR/original.json"
 printf '%s\n' '{"reject":true,"user":"diagnostic-user","pass":"diagnostic-password","id":"diagnostic-id","privateKey":"diagnostic-private"}' > "$TMP_DIR/bad.json"
-if validate_and_install_config "$TMP_DIR/bad.json" > "$TMP_DIR/error.out" 2>&1; then
+if validate_config "$TMP_DIR/bad.json" > "$TMP_DIR/error.out" 2>&1; then
     echo '校验失败应返回非零' >&2; exit 1
 fi
 grep -q 'mock configuration rejected' "$TMP_DIR/error.out"
@@ -124,7 +124,8 @@ if grep -Eq 'diagnostic-(user|password|id|private)' "$TMP_DIR/error.out"; then
     echo '错误提示不得包含账号、密码、UUID 或私钥' >&2; exit 1
 fi
 cmp "$CONFIG_FILE" "$TMP_DIR/original.json"
-validate_and_install_config "$TMP_DIR/new.json"
+validate_config "$TMP_DIR/new.json"
+install_validated_config "$TMP_DIR/new.json"
 [[ -f "$CONFIG_BACKUP" && $(stat -c %a "$CONFIG_BACKUP") == 600 ]]
 [[ $(stat -c %a "$CONFIG_FILE") == 640 ]]
 start_service
@@ -527,6 +528,16 @@ PYEOF
     if [[ -n "$XRAY_TEST_BIN" ]]; then
         python3 test_socks_relay.py "$XRAY_TEST_BIN" "$CONFIG_FILE"
     fi
+    assert_unchanged_outbound() {
+        local before_calls before_backups
+        before_calls=$(wc -l < "$CALLS")
+        before_backups=$(find "$TMP_DIR" -name '*.bak.*' | wc -l)
+        apply_change edit-outbound socks-in-1 socks5-socks-in-1-3 > "$TMP_DIR/noop.out"
+        grep -Fq '配置未变化' "$TMP_DIR/noop.out"
+        [[ $(wc -l < "$CALLS") == "$before_calls" ]]
+        [[ $(find "$TMP_DIR" -name '*.bak.*' | wc -l) == "$before_backups" ]]
+    }
+    assert_unchanged_outbound
     test_reality_key="$PUBLIC_KEY"
     [[ ${#test_reality_key} == 43 ]] || test_reality_key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
     for query in \
@@ -542,6 +553,7 @@ PYEOF
     parse_outbound_raw 'socks5://restored.example:1080'
     NODES=("$PARSED_NODE")
     apply_change edit-outbound socks-in-1 socks5-socks-in-1-3 > "$TMP_DIR/socks-out-restored.out"
+    assert_unchanged_outbound
     python3 - "$CONFIG_FILE" "$TMP_DIR/socks-before.json" <<'PYEOF'
 import json, sys
 current, original = (json.load(open(path)) for path in sys.argv[1:])
