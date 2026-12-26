@@ -380,11 +380,8 @@ fetch_core() (
 )
 
 install_xray() {
-    local mode="${1:-}" selected="" tag="$XRAY_VERSION" arch metadata digest="" existing=""
-    if [[ "$tag" != latest && ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        echo "XRAY_VERSION 必须是 latest 或官方标签（如 v26.12.22）。" >&2; return 1
-    fi
-    # 日常管理复用本次选定或服务已使用的专用核心，不依赖网络。
+    local mode="${1:-}" tag="$XRAY_VERSION" arch metadata digest="" existing=""
+    # 日常管理沿用服务的核心，包括旧版共享路径。
     if [[ "$mode" != refresh ]]; then
         if [[ -n "$XRAY_BIN" ]]; then
             existing="$XRAY_BIN"
@@ -396,16 +393,19 @@ install_xray() {
             if [[ "$SERVICE_MANAGER" == openrc ]]; then
                 existing=$(sed -n 's/^command="\([^"]*\)"$/\1/p' "$SERVICE_FILE")
             else
-                existing=$(sed -n 's/^ExecStart="\([^"]*\)" run -config .*/\1/p' "$SERVICE_FILE")
+                existing=$(sed -nE 's/^ExecStart="([^"]+)" run -config .*/\1/p; s/^ExecStart=([^"[:space:]]+) run -config .*/\1/p' "$SERVICE_FILE")
             fi
         fi
-        local subpath="${existing#"$CORE_DIR"/}"
-        if [[ "$existing" != "$subpath" && "$subpath" =~ ^v[0-9]+\.[0-9]+\.[0-9]+/xray$ && -x "$existing" ]]; then
-            selected=$(core_version "$existing") || selected=""
-            if [[ -n "$selected" && "$existing" == "$CORE_DIR/$selected/xray" && ( "$tag" == latest || "$tag" == "$selected" ) ]]; then
-                XRAY_BIN="$existing"; return 0
-            fi
+        if [[ -x "$existing" ]] && core_version "$existing" >/dev/null; then
+            XRAY_BIN="$existing"; return 0
         fi
+        if [[ "$mode" == reuse || -f "$SERVICE_FILE" || -f "$CORE_DIR/selected" ]]; then
+            echo "无法复用现有 Xray 核心，请运行 xrelay --update-core。" >&2
+            return 1
+        fi
+    fi
+    if [[ "$tag" != latest && ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "XRAY_VERSION 必须是 latest 或官方标签（如 v26.12.22）。" >&2; return 1
     fi
     case $(uname -m) in
         x86_64|amd64) arch=64 ;;
@@ -1733,7 +1733,7 @@ main() {
         install_xray refresh || return 1
         [[ "${2:-}" == --menu ]] || return 0
     elif has_nodes; then
-        install_xray || return 1
+        install_xray reuse || return 1
     fi
     manage_menu
 }

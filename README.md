@@ -52,7 +52,9 @@ START_PORT=30000 REALITY_SERVER_NAME=www.bosch.com xrelay
 
 ## 与已有 Xray 共存
 
-安装、更新或首次添加节点时，默认从 [XTLS/Xray-core 最新正式发行版](https://github.com/XTLS/Xray-core/releases/latest) 选择 Linux x86_64 / ARM64 核心，保存到 `/usr/local/lib/xray-relay/<版本>/xray`。不覆盖或重启系统、233boy 或其他服务的 Xray。正常打开菜单复用 xray-relay 已选的专用核心，不后台检查更新。
+打开菜单和添加节点时沿用现有核心，包括旧版共享核心，不联网检查版本。只有运行安装脚本或手动执行 `xrelay --update-core` 才会升级。尚未安装核心时，首次添加节点会自动安装。
+
+默认从 [XTLS/Xray-core 最新正式发行版](https://github.com/XTLS/Xray-core/releases/latest) 选择 Linux x86_64 / ARM64 核心，保存到 `/usr/local/lib/xray-relay/<版本>/xray`。不覆盖或重启系统、233boy 或其他服务的 Xray。
 
 手动检查并切换到最新正式版用 `xrelay --update-core`。要固定到指定版本，执行 `XRAY_VERSION=v26.12.22 xrelay --update-core`。再次显式更新而不指定版本时恢复选择最新版。当前版本已下载时不重复下载。
 

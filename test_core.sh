@@ -42,11 +42,25 @@ service_control() {
 sleep() { :; }
 preflight_check() { :; }
 make_zip "$fixture_tag"
-printf 'untouched' > "$old"; chmod +x "$old"
+printf '#!/bin/sh\necho "Xray 1.0.0 (shared)"\n' > "$old"; chmod +x "$old"
+old_content=$(cat "$old")
 printf '[Service]\nUser=nobody\nExecStart="%s" run -config "%s"\n' "$old" "$CONFIG_FILE" > "$SERVICE_FILE"
-printf '{}\n' > "$CONFIG_FILE"
+printf '{"inbounds":[{"protocol":"socks"}]}\n' > "$CONFIG_FILE"
+(
+    OFFLINE=1 XRAY_VERSION=v2.0.0
+    manage_menu() { [[ "$XRAY_BIN" == "$old" ]]; }
+    main
+    install_xray
+    SERVICE_MANAGER=openrc SERVICE_FILE="$dir/openrc" XRAY_BIN=""
+    printf 'command="%s"\n' "$old" > "$SERVICE_FILE"
+    main
+    XRAY_BIN=""
+    printf 'command="/missing/xray"\n' > "$SERVICE_FILE"
+    if main 2>/dev/null; then exit 1; fi
+    [[ ! -s "$calls" && ! -s "$dir/service.calls" ]]
+)
 main --update-core > /dev/null
-[[ "$XRAY_BIN" == "$CORE_DIR/v1.2.3/xray" && $(<"$old") == untouched ]]
+[[ "$XRAY_BIN" == "$CORE_DIR/v1.2.3/xray" && $(<"$old") == "$old_content" ]]
 grep -Fxq "ExecStart=\"$XRAY_BIN\" run -config \"$CONFIG_FILE\"" "$SERVICE_FILE"
 grep -Fxq User=nobody "$SERVICE_FILE"; grep -Fxq restart "$dir/service.calls"
 first_calls=$(wc -l < "$calls")
